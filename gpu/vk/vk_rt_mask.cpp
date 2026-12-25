@@ -39,6 +39,7 @@
 #include "vk_builtin_spv.h"
 #include "vk_rt.h"
 #include "vk_rt_di.h"
+#include "compat/longshot_env.h"
 
 #include <algorithm>
 #include <cmath>
@@ -914,7 +915,8 @@ void mask_after_draw(VkCommandBuffer cmd, const NvnState& s, const Program& p, c
     }
     // (the sun's shadow only where the game's mask has one: the combine writes g, the cascades. Inside the Deku Tree it
     // writes r alone: no sun there, and the scene block's cascade matrices are the last area's)
-    k.view.sun_shadows = (s.chmask.mask & 2) != 0;
+    static const bool disable_shadows = env_on("HOS_DISABLE_SHADOWS");
+    k.view.sun_shadows = !disable_shadows && (s.chmask.mask & 2) != 0;
     k.combine_static = (s.chmask.mask & 8) != 0;
     run_pass(cmd, at, k.view.sun_shadows, false);
 }
