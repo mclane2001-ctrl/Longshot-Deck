@@ -134,6 +134,20 @@ pub(crate) fn count(k: Pass, s: S, v: u64) {
     LOCAL.with_borrow_mut(|(t, _)| t[k as usize][s as usize] += v as i64);
 }
 
+/// Record a completed hook call and its counters with one thread-local borrow.
+pub(crate) fn call(k: Pass, values: &[(S, u64)]) {
+    let full = LOCAL.with_borrow_mut(|(t, calls)| {
+        for &(s, v) in values {
+            t[k as usize][s as usize] += v as i64;
+        }
+        *calls += 1;
+        *calls >= FLUSH_CALLS
+    });
+    if full {
+        flush();
+    }
+}
+
 /// A call ended: the thread's table into the totals every 256 calls, and the log's line when 10 s have passed.
 pub(crate) fn call_done() {
     let full = LOCAL.with_borrow_mut(|(_, calls)| {

@@ -3775,13 +3775,19 @@ void maybe_split(VkCommandBuffer& cmd) {
     const int64_t kPartMin = lim.min, kPartMax = lim.max, kPartFirst = lim.first;
     const int mode = rec_cur ? rec_cur->adaptive_mode : part_adaptive_mode();
     const bool can_split = rec_cur && rec_parts + 1 < kMaxParts && !dump_on();
+    const int64_t w = part_work + 1;
+    const int64_t b_need = perf_lines::g_bench_ab_value;
+    const int64_t earliest = rec_parts == 0 && kPartFirst > 0 ? kPartFirst : kPartMin;
+    if (can_split && mode != 2 && b_need <= 0 && w < earliest) {
+        part_work = w;
+        return;
+    }
     const int index = mode == 5 && can_split && rec_parts >= 2 && part_work + 1 >= kPartMin
         ? feedback_index(rec_cur->part, rec_parts) : rec_parts;
     // (PerfInstr B1: RX_VK_BENCH_AB=chunk:<n> gives the bench's B arm a part length of its own)
     // (asked only where B's part length changes this draw's split decision: perf_lines::bench_b counts real changes. An
     // arm splits here only past every early-out below: can_split, then its length, then a closed pass unless at the ceiling)
     const int64_t a_need = part_adaptive_fast::part_threshold(index, kPartFirst, kPartMin, kPartMax, part_ramps(mode));
-    const int64_t b_need = perf_lines::g_bench_ab_value, w = part_work + 1;
     // (the pass is looked up once at most, and only where the arms' lengths disagree: with the bench off, b_need is 0 and
     // nothing is asked here; the guard below reuses the answer)
     int pass_state = -1;
