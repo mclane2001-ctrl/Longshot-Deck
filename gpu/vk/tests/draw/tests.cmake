@@ -17,6 +17,7 @@ ls_test(jitter_tie_bias_replay SOURCES jitter_tie_bias.cpp NO_DOCTEST CUTS tie_c
         FLAGS -Wno-unused-variable -Wno-unused-parameter -Wno-unused-function WARN)
 ls_test(sun_jitter_bias SOURCES sun_jitter_bias.cpp NO_DOCTEST CUTS sun_fns tie_dyn_types sun_state_head sun_gen_hit sun_state_tail
         NEEDS vulkan_headers FLAGS -Wno-unused-variable -Wno-unused-parameter -Wno-unused-function WARN)
+ls_test(render_skip SOURCES render_skip.cpp)
 ls_test(mask_history_retire SOURCES mask_history_retire.cpp CUTS mask_retire)
 ls_test(mesh_args_cleanup SOURCES mesh_args_cleanup.cpp NO_DOCTEST CUTS mesh_args FLAGS -O0 WARN)
 ls_test(history_guard SOURCES history_guard.cpp CUTS history_guard FLAGS -Wall -Wextra)

@@ -134,6 +134,7 @@
 #include "widen8.h"   // (Widen8: restart-off 8-bit draws' indices widened zero-extended by LS at the draw, MoltenVK only: index8_raw)
 #include "mesh_batch.h"   // (MeshBatch: on MoltenVK, a pass's mesh fallback draws in that pass, their dispatches first)
 #include "private_memory.h"   // (MetalScratch: RX_VK_LMEM_LOG's first binds; log-only)
+#include "render_skip.h"
 
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "shaders/clear_f_frag_spv.h"
@@ -16710,14 +16711,12 @@ struct FlowWater {
     uint32_t foam, fa_b, fa_w, fb_b, fb_w, fs_b, fs_w;
 };
 constexpr FlowWater kFlowWaters[] = {
-    {0xffbbbce750243eb1ull, 19, 9, 81, 11, 76, 11, 78, 20, 11, 77, 11, 79, 11, 57},
-    {0xf308ffc6713fa5eaull, 19, 9, 81, 11, 76, 11, 78, 20, 11, 77, 11, 79, 11, 57},   // (its sibling: the other side)
+    {render_skip::kFlowWaterPrograms[0], 19, 9, 81, 11, 76, 11, 78, 20, 11, 77, 11, 79, 11, 57},
+    {render_skip::kFlowWaterPrograms[1], 19, 9, 81, 11, 76, 11, 78, 20, 11, 77, 11, 79, 11, 57},   // (its sibling: the other side)
 };
 /// Whether a program is one of them (asked at every draw: a compare each)
 static inline bool flow_water_key(uint64_t key) {
-    for (const auto& x : kFlowWaters)
-        if (x.key == key) return true;
-    return false;
+    return render_skip::flow_water_program(key);
 }
 /// The NVN stage and constant buffer of a program's SPIR-V binding (bindings are numbered in make_layout's order: each
 /// stage's uniform buffers, storage buffers, texel buffers, textures, images). False: another kind of descriptor
@@ -18120,6 +18119,17 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     // (longshot: a watched program's last draw, gfx.programs.seen, even if a skip or a pipeline not yet made leaves this draw
     // out below; nothing with none watched)
     program_hooks_drawn(cp->key);
+    static const bool disable_shadows = env_on("HOS_DISABLE_SHADOWS");
+    static const bool disable_water = env_on("HOS_DISABLE_WATER");
+    if (disable_shadows) {
+        const bool shadow_map = at.depth && render_skip::shadow_map_target(
+            at.n, at.depth_format == VK_FORMAT_D16_UNORM, at.width, at.height);
+        const bool shadow_mask = render_skip::shadow_mask_program(cp->key) ||
+            render_skip::shadow_mask_draw(at.n, at.n > 0 && at.color_format[0] == VK_FORMAT_R8G8B8A8_UNORM,
+                                          (uint32_t)s.chmask.mask, (uint32_t)s.blend[0].eq_rgb);
+        if (shadow_map || shadow_mask) SKIP_HERE();
+    }
+    if (disable_water && render_skip::flow_water_program(cp->key)) SKIP_HERE();
     if (dev.policy.maxwell_bc4_pass_split && cp->key == 0xdc5db6b9f2ab0da3ull) {
         static std::atomic<bool> told{false};
         if (!told.exchange(true, std::memory_order_relaxed))
