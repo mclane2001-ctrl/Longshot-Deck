@@ -26,7 +26,6 @@ fn count_hook(cx: &mut SiteCx<'_, '_>, k: Pass, answer: CountAnswer) -> i32 {
     let c = crate::ctx(cx);
     let mut r = crate::regs(c);
     let dx = declines::on();
-    stats::count(k, S::Calls, 1);
     let mut n = 0;
     if mode == Mode::Check {
         // (a pending answer left by a loop that did not reach its way out: dropped)
@@ -38,17 +37,14 @@ fn count_hook(cx: &mut SiteCx<'_, '_>, k: Pass, answer: CountAnswer) -> i32 {
             declines::call(k, n, if h == Answer::Done { n } else { 0 }, h != Answer::Done);
         }
         if h == Answer::Done {
-            stats::count(k, S::All, 1);
-            stats::count(k, S::RecNative, n);
+            stats::call(k, &[(S::Calls, 1), (S::All, 1), (S::RecNative, n)]);
             // (the lifted loop runs; its way out compares)
             PENDING.set(Some(Pending { k, records: n, cp, want }));
             return 0;
         }
-        if h == Answer::Declined {
-            stats::count(k, S::RecLifted, n);
-        }
+        let lifted = if h == Answer::Declined { n } else { 0 };
         check::other(k, h);
-        stats::call_done();
+        stats::call(k, &[(S::Calls, 1), (S::RecLifted, lifted)]);
         return 0;
     }
     let h = answer(&mut r, None, &mut n);
@@ -58,13 +54,10 @@ fn count_hook(cx: &mut SiteCx<'_, '_>, k: Pass, answer: CountAnswer) -> i32 {
     let done = h == Answer::Done;
     if done {
         crate::put(c, &r);
-        stats::count(k, S::All, 1);
-        stats::count(k, S::RecNative, n);
+        stats::call(k, &[(S::Calls, 1), (S::All, 1), (S::RecNative, n)]);
     } else {
-        stats::count(k, S::Declined, 1);
-        stats::count(k, S::RecLifted, n);
+        stats::call(k, &[(S::Calls, 1), (S::Declined, 1), (S::RecLifted, n)]);
     }
-    stats::call_done();
     i32::from(done)
 }
 
