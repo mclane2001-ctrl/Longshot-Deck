@@ -4,6 +4,7 @@ ls_test(dummy_views SOURCES dummy_views.cpp NO_DOCTEST CUTS draw_dummy_depth_gua
         FLAGS -O1 -Wno-missing-field-initializers -Wno-unused-parameter WARN)
 # The bindings kept, the readiness decision, the statistics' keys, the stream's visibility
 ls_test(draw_binds SOURCES draw_binds.cpp NEEDS vulkan_headers WARN)
+ls_test(desc_reuse SOURCES desc_reuse.cpp INCLUDES "${REPO}/gpu/vk" WARN)
 ls_test(draw_side_effects SOURCES draw_side_effects.cpp NO_DOCTEST CUTS draw_writes_memory draw_readiness
         INCLUDES "${REPO}/gpu/vk" FLAGS -Wno-unused-variable TIMEOUT 300)
 ls_test(draw_stats_codes SOURCES draw_stats_codes.cpp CUTS stats_meta stats_query stats_code_keys WARN)
