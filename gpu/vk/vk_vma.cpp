@@ -406,10 +406,13 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
     ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     ai.priority = memory_priority::image(memory_tiers(), target, textures);   // (a memory object of its own; a pool's block has its pool's)
     if (dev.memory_budget) ai.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+    VkResult last_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    bool pool_attempted = false, budget_retried = false;
     if (dedicated) {   // (a memory object of its own, which freeing gives back whole: a pool's block is kept by VMA when it empties)
         VmaAllocationCreateInfo dai = ai;
         dai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-        if (vmaCreateImage(vma, &ci, &dai, &image, &allocation, nullptr) == VK_SUCCESS) return made();
+        last_result = vmaCreateImage(vma, &ci, &dai, &image, &allocation, nullptr);
+        if (last_result == VK_SUCCESS) return made();
     }
     ImageNeed own_need{&ci};   // (the size class's, where the caller asked nothing)
     if (VmaPool pool = textures && textures_pool() ? textures_pool_for(ci, need ? need : &own_need)
@@ -429,16 +432,19 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
         if (pool != target_image_pool || target_pool_takes(ci, need)) {
             // (the clock is read only for the 8 MB pool, the one whose refusal is told)
             const auto t0 = small ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            pool_ok = vmaCreateImage(vma, &ci, &pai, &image, &allocation, nullptr) == VK_SUCCESS;
+            last_result = vmaCreateImage(vma, &ci, &pai, &image, &allocation, nullptr);
+            pool_ok = last_result == VK_SUCCESS;
             if (small) pool_ms = ms_since(t0);
-            tried_pool = true;
+            tried_pool = true, pool_attempted = true;
         }
         if (pool_ok) return made();
         if (small) {   // (bigger than its 8 MB blocks: one of its own, not in a 64 MB block of VMA's)
             VmaAllocationCreateInfo dai = ai;
             dai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
             const auto t1 = std::chrono::steady_clock::now();
-            const bool own_ok = vmaCreateImage(vma, &ci, &dai, &image, &allocation, nullptr) == VK_SUCCESS;
+            const VkResult own_result = vmaCreateImage(vma, &ci, &dai, &image, &allocation, nullptr);
+            last_result = own_result;
+            const bool own_ok = own_result == VK_SUCCESS;
             const double own_ms = ms_since(t1);
             // (a vkAllocateMemory each, ~170 ms on AMD's driver for 128 MB ones: the first 16 told, then the 32nd, 64th..., failed
             // or not. The size is the one made, or, refused, the one the image asked for. The count is process-wide: in a long session a
@@ -456,20 +462,36 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
             if (own_ok) return made();
         }
     }
-    if (vmaCreateImage(vma, &ci, &ai, &image, &allocation, nullptr) == VK_SUCCESS) return made();
+    last_result = vmaCreateImage(vma, &ci, &ai, &image, &allocation, nullptr);
+    if (last_result == VK_SUCCESS) return made();
     if (ai.flags & VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT) {
         static std::atomic<int> told_budget{0};
         if (told_budget++ < 10) logf("vk: image over budget, retrying without WITHIN_BUDGET");
         VmaAllocationCreateInfo vai = ai;
         vai.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-        if (vmaCreateImage(vma, &ci, &vai, &image, &allocation, nullptr) == VK_SUCCESS) return made();
+        last_result = vmaCreateImage(vma, &ci, &vai, &image, &allocation, nullptr);
+        budget_retried = true;
+        if (last_result == VK_SUCCESS) return made();
     }
     // (longshot) VRAM is full (a 4 GB card at a high resolution, #96): an image left unmade is a black screen, so it goes
     // to system memory instead, slow but drawn
     VmaAllocationCreateInfo sai{};
     sai.usage = VMA_MEMORY_USAGE_AUTO;
     sai.priority = ai.priority;
-    if (vmaCreateImage(vma, &ci, &sai, &image, &allocation, nullptr) != VK_SUCCESS) return false;
+    last_result = vmaCreateImage(vma, &ci, &sai, &image, &allocation, nullptr);
+    if (last_result != VK_SUCCESS) {
+        // (longshot) The final refusal: the only line that says every path (pool, dedicated, budget retry, system memory)
+        // failed. Bounded, with the VkResult and the image's shape, so a Kakariko entry's failure is in the log tail.
+        static std::atomic<int> failed{0};
+        if (const int k = ++failed; k <= 16 || !(k & (k - 1)))
+            logf_at(log_warn,
+                    "vk: image allocation failed (VkResult %d; #%d): %ux%u format %d usage %#x mip %u layers %u samples %d, "
+                    "dedicated %d target %d textures %d, pool %s, budget retry %s",
+                    (int)last_result, k, ci.extent.width, ci.extent.height, (int)ci.format, ci.usage, ci.mipLevels,
+                    ci.arrayLayers, (int)ci.samples, dedicated, target, textures, pool_attempted ? "tried" : "none",
+                    budget_retried ? "tried" : "not tried");
+        return false;
+    }
     static std::atomic<int> told{0};
     if (told++ < 4) logf("vk: VRAM full: a %ux%u image (format %d) in system memory", ci.extent.width, ci.extent.height, (int)ci.format);
     return made();
