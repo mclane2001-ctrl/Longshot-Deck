@@ -611,7 +611,11 @@ bool make_image(VkCommandBuffer cmd, Image& im, VkFormat format, uint32_t w, uin
     VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vc.image = im.image, vc.viewType = VK_IMAGE_VIEW_TYPE_2D, vc.format = format;
     vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(dev.device, &vc, nullptr, &im.view) != VK_SUCCESS) {
+    const VkResult view_result = vkCreateImageView(dev.device, &vc, nullptr, &im.view);
+    if (view_result != VK_SUCCESS) {
+        static std::atomic<int> told{0};
+        if (told++ < 8)
+            logf("vk: temporal image %ux%u format %d view not made (VkResult %d)", w, h, (int)format, (int)view_result);
         destroy_image(im.image, im.memory);
         return im = {}, false;
     }
@@ -790,7 +794,14 @@ VkImageView depth_view(Texture* t) {
     vc.image = t->image, vc.viewType = VK_IMAGE_VIEW_TYPE_2D, vc.format = t->format;
     vc.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     VkImageView v = VK_NULL_HANDLE;
-    if (vkCreateImageView(dev.device, &vc, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
+    const VkResult vr = vkCreateImageView(dev.device, &vc, nullptr, &v);
+    if (vr != VK_SUCCESS) {
+        static std::atomic<int> told{0};
+        if (told++ < 8)
+            logf("vk: temporal depth view of texture %#llx %ux%u format %d not made (VkResult %d)",
+                 (unsigned long long)t->gpu, t->width, t->height, (int)t->format, (int)vr);
+        v = VK_NULL_HANDLE;
+    }
     s.depth_views[t->image] = v;
     return v;
 }
@@ -813,7 +824,14 @@ VkImageView color_view(const Texture* t) {
     vc.image = t->image, vc.viewType = VK_IMAGE_VIEW_TYPE_2D, vc.format = t->format;
     vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView v = VK_NULL_HANDLE;
-    if (vkCreateImageView(dev.device, &vc, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
+    const VkResult vr = vkCreateImageView(dev.device, &vc, nullptr, &v);
+    if (vr != VK_SUCCESS) {
+        static std::atomic<int> told{0};
+        if (told++ < 8)
+            logf("vk: temporal color view of texture %#llx %ux%u format %d not made (VkResult %d)",
+                 (unsigned long long)t->gpu, t->width, t->height, (int)t->format, (int)vr);
+        v = VK_NULL_HANDLE;
+    }
     s.color_views[t->image] = v;
     return v;
 }
