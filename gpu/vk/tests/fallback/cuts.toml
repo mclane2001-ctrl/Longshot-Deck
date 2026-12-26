@@ -38,3 +38,13 @@ replace = [
   ["? Shader::Backend::SPIRV::MeshFallbackPayloadBytes(p.fallback_task_threads,",
    "? (uint64_t{Shader::Backend::SPIRV::MESH_FALLBACK_PAYLOAD_BASE} + (65535u + p.fallback_task_threads - 1) / p.fallback_task_threads * p.fallback_payload_words) * 4 + 0 * ("],
 ]
+
+# (RX_VK_FALLBACK_OVERLAP: the descriptors a batched fallback draw built, kept for its graphics replay)
+[fallback_desc_reuse]
+source = "gpu/vk/vk_draw.cpp"
+between = ["/// (RX_VK_FALLBACK_OVERLAP) The descriptors draw() built for a batched draw", "TLS_OBJECT(fallback_descs"]
+
+[[fallback_desc_reuse.mutant]]
+name = "the replay keeps descriptors after the uniform generation moved"
+replace = [["if (!d.valid || d.ub != ub_gen || d.dgen != dgen || d.pgen != pgen) return false;",
+            "if (!d.valid || d.dgen != dgen || d.pgen != pgen) return false;"]]

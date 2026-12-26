@@ -215,9 +215,10 @@ enum LogLevel : int { log_error, log_warn, log_info, log_debug, log_trace };   /
 template<class... T> void logf_at(int, const char*, T...) {}
 std::vector<FallbackPending>& fallback_batch() { static std::vector<FallbackPending> b; return b; }
 std::vector<FallbackCompute>& fallback_computes() { static std::vector<FallbackCompute> c; return c; }
-std::atomic<int64_t> st_fb_batches{0}, st_fb_batched{0}, st_fb_alone{0};
+std::atomic<int64_t> st_fb_batches{0}, st_fb_batched{0}, st_fb_alone{0}, st_fb_descs_kept{0};
 VkBuffer fallback_batch_records = VK_NULL_HANDLE;
 uint64_t fallback_batch_area = 0;
+size_t fallback_replay = ~size_t{0};   // (the batch member being replayed: vk_draw.cpp's fallback_batch_flush)
 bool other_work_since_barrier = false;
 VkCommandBuffer barrier_cmd_state = nullptr;
 uint64_t barrier_epoch_state = 1, shader_write_barrier_epoch = UINT64_MAX;
@@ -233,7 +234,8 @@ void vkCmdPushDescriptorSetKHR(VkCommandBuffer, int, VkPipelineLayout, uint32_t,
 void vkCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*) {}
 void descriptors_disturbed() {}
 int batch_draws_executed = 0;
-void draw(VkCommandBuffer, NvnState&, const DrawArgs&) { batch_draws_executed++; }
+size_t replay_seen = ~size_t{0};   // (fallback_replay as draw() saw it)
+void draw(VkCommandBuffer, NvnState&, const DrawArgs&) { replay_seen = fallback_replay; batch_draws_executed++; }
 uint64_t texture_frame_no() { return 0; }
 
 #include "cut/mesh_conv_real.inc"
@@ -353,6 +355,7 @@ TEST_CASE("fallback_batch_flush covers prior fragment SSBO writes and publishes 
         fallback_computes().push_back(comp);
         stage_barriers.clear();
         batch_draws_executed = 0;
+        replay_seen = ~size_t{0};
     };
 
     // 1) Clean prior pass (no fragment/shader SSBO write at the current barrier epoch): narrow header barrier is allowed,
@@ -365,6 +368,8 @@ TEST_CASE("fallback_batch_flush covers prior fragment SSBO writes and publishes 
     queue_one();
     fallback_batch_flush(cmd);
     CHECK(batch_draws_executed == 1);
+    CHECK(replay_seen == 0);   // (the member replayed: its kept descriptors' index)
+    CHECK(fallback_replay == ~size_t{0});   // (cleared after it)
     REQUIRE(stage_barriers.size() == 4);
     CHECK(stage_barriers[1].label == "barrier (fallback batch header)");
     CHECK((stage_barriers[1].src_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) == 0);

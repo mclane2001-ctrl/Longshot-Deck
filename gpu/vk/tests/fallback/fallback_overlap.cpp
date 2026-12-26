@@ -11,6 +11,19 @@ TEST_CASE("the compute fallback batches 8 draws, on Steam Deck too") {
                   "!dev.mesh_shader && dev.mesh_fallback ? 8 : 0"));
 }
 
+TEST_CASE("a batched fallback draw keeps its descriptors for its graphics replay") {
+    const std::string draw = read_repo_file("gpu/vk/vk_draw.cpp");
+    CHECK(src_has(draw, "fallback_desc_save(kept, p, reg_gen, ub_gen, dgen, pgen);"));
+    CHECK(src_has(draw, "fallback_desc_restore(fallback_descs()[replay_batch], p);"));
+    CHECK(src_has(draw, "fallback_desc_kept(fallback_descs()[replay_batch], reg_gen, ub_gen, dgen, pgen)"));
+    CHECK(src_has(draw, "if (batch_desc) ubo_delta = false;"));
+    // (the batch's replay marks the member before draw() and clears it after)
+    const size_t mark = draw.find("        fallback_replay = i;");
+    const size_t call = draw.find("        draw(cmd, e.s, e.d);", mark);
+    const size_t clear = draw.find("        fallback_replay = ~size_t{0};", call);
+    CHECK((mark != std::string::npos && call != std::string::npos && clear != std::string::npos && mark < call && call < clear));
+}
+
 TEST_CASE("the batches' slices, their room and the draws that take one") {
     using namespace fallback_overlap;
     constexpr uint32_t kHeader = 8, kArea = 32u << 20;   // (emit_spirv.h MESH_FALLBACK_HEADER_WORDS, MESH_FALLBACK_RECORD_WORDS)

@@ -15886,42 +15886,115 @@ TLS_OBJECT(fallback_kept, FallbackCompute)   // (fallback_keep's, for the batch 
 thread_local VkBuffer fallback_batch_records = VK_NULL_HANDLE;   // (set while a batched draw is drawn at the batch's end)
 thread_local uint64_t fallback_batch_area = 0;   // (and its slice's area words, its header's: draw()'s FallbackRotation)
 thread_local bool fallback_no_batch = false;   // (a draw made again alone, its compute not kept: fallback_record refused it)
-std::atomic<int64_t> st_fb_batched{0}, st_fb_batches{0}, st_fb_alone{0};
+std::atomic<int64_t> st_fb_batched{0}, st_fb_batches{0}, st_fb_alone{0}, st_fb_descs_kept{0};
+
+/// (RX_VK_FALLBACK_OVERLAP) The descriptors draw() built for a batched draw, kept to restore on its replay in
+/// fallback_batch_flush (fallback_desc_restore): a draw taken into a batch returns before its graphics bind, and its replay
+/// would build its descriptors again. Kept (fallback_desc_kept) only while every generation its build read is unchanged.
+struct FallbackDescriptors {
+    std::vector<VkWriteDescriptorSet> writes;
+    std::vector<VkDescriptorBufferInfo> bufs;
+    std::vector<VkDescriptorImageInfo> imgs;
+    std::vector<VkBufferView> views;
+    std::vector<DescWriter::DepthSample> depth_samples;
+    std::vector<const Texture*> sampled;
+    std::vector<uint64_t> fp;
+    uint64_t reg = 0, ub = 0, dgen = 0, pgen = 0, samp = 0, destroy = 0, build_id = 0;
+    bool fp_on = false, fp_dummy = false, unbindable = false, valid = false;
+};
+/// Copies the writes of `src` and the buffers, images and views they point at into the vectors of `to`; false where a
+/// write has a pNext (not copied). `to`'s writes then point at its own copies.
+bool fallback_writes_copy(const std::vector<VkWriteDescriptorSet>& src, std::vector<VkWriteDescriptorSet>& writes,
+                          std::vector<VkDescriptorBufferInfo>& bufs, std::vector<VkDescriptorImageInfo>& imgs,
+                          std::vector<VkBufferView>& views) {
+    writes.clear(), bufs.clear(), imgs.clear(), views.clear();
+    struct At { int kind; size_t at; };
+    static thread_local std::vector<At> at;
+    at.clear();
+    at.reserve(src.size());
+    for (const VkWriteDescriptorSet& w : src) {
+        if (w.pNext) return false;
+        if (w.pImageInfo) {
+            at.push_back({1, imgs.size()});
+            imgs.insert(imgs.end(), w.pImageInfo, w.pImageInfo + w.descriptorCount);
+        } else if (w.pBufferInfo) {
+            at.push_back({2, bufs.size()});
+            bufs.insert(bufs.end(), w.pBufferInfo, w.pBufferInfo + w.descriptorCount);
+        } else if (w.pTexelBufferView) {
+            at.push_back({3, views.size()});
+            views.insert(views.end(), w.pTexelBufferView, w.pTexelBufferView + w.descriptorCount);
+        } else {
+            at.push_back({0, 0});
+        }
+        writes.push_back(w);
+    }
+    for (size_t i = 0; i < writes.size(); i++) {   // (pointed at the copies once all are in: the vectors no longer move)
+        VkWriteDescriptorSet& w = writes[i];
+        w.pImageInfo = at[i].kind == 1 && !imgs.empty() ? imgs.data() + at[i].at : nullptr;
+        w.pBufferInfo = at[i].kind == 2 && !bufs.empty() ? bufs.data() + at[i].at : nullptr;
+        w.pTexelBufferView = at[i].kind == 3 && !views.empty() ? views.data() + at[i].at : nullptr;
+    }
+    return true;
+}
+/// Saves the descriptors draw() built for `p` (dw()) into `d` for the batch's replay; keeps `d` invalid where they are
+/// not copied as they are
+bool fallback_desc_save(FallbackDescriptors& d, const Program& p, uint64_t reg_gen, uint64_t ub_gen, uint64_t dgen,
+                        uint64_t pgen) {
+    const DescWriter& wr = dw();
+    d.valid = false;
+    if (wr.prog != &p || !fallback_writes_copy(wr.writes, d.writes, d.bufs, d.imgs, d.views)) return false;
+    d.depth_samples = wr.depth_samples;
+    d.sampled = draw_sampled();
+    d.fp = desc_fp();
+    d.reg = reg_gen, d.ub = ub_gen, d.dgen = dgen, d.pgen = pgen;
+    d.samp = desc_samp_seen, d.destroy = desc_destroy_seen;
+    d.build_id = wr.build_id;
+    d.fp_on = desc_fp_on, d.fp_dummy = desc_fp_dummy;
+    d.unbindable = wr.unbindable_image;
+    d.valid = true;
+    return true;
+}
+/// (RX_VK_FALLBACK_OVERLAP) Whether a batched draw's saved descriptors still stand at its replay: no uniform update, texture
+/// eviction, pack change or slot registration since the build could make them stale (as draw()'s own descriptor reuse checks
+/// them: desc_slots_kept)
+bool fallback_desc_kept(const FallbackDescriptors& d, uint64_t reg_gen, uint64_t ub_gen, uint64_t dgen, uint64_t pgen) {
+    if (!d.valid || d.ub != ub_gen || d.dgen != dgen || d.pgen != pgen) return false;
+    if (!d.fp_on) return d.reg == reg_gen;
+    if (d.samp != sampler_registrations_generation() || d.destroy != texture_destroy_generation()) return false;
+    if (d.fp_dummy && d.reg != reg_gen) return false;
+    for (const uint64_t e : d.fp)
+        if (texture_slot_version((int)(e & 0xFFFFF)) != (uint32_t)(e >> 20)) return false;
+    return true;
+}
+/// Restores a batched draw's saved descriptors into dw() for its graphics bind: the writes point at their copies, and the
+/// build's handle record is restored for the next draw's descriptor reuse. Never ubo-delta-safe (its entries are not kept)
+void fallback_desc_restore(const FallbackDescriptors& d, const Program& p) {
+    DescWriter& wr = dw();
+    wr.reset();
+    fallback_writes_copy(d.writes, wr.writes, wr.bufs, wr.imgs, wr.views);
+    wr.depth_samples = d.depth_samples;
+    wr.prog = &p;
+    wr.build_id = d.build_id;
+    wr.ubo_delta_safe = false;
+    wr.unbindable_image = d.unbindable;
+    draw_sampled() = d.sampled;
+    desc_fp() = d.fp;
+    desc_fp_on = d.fp_on, desc_fp_dummy = d.fp_dummy;
+    desc_samp_seen = d.samp, desc_destroy_seen = d.destroy;
+}
+TLS_OBJECT(fallback_descs, std::vector<FallbackDescriptors>)   // (the batch's kept descriptors, by its index)
+thread_local size_t fallback_replay = ~size_t{0};   // (the batch member being replayed: fallback_batch_flush, draw())
 
 /// The descriptors draw() built (dw()), copied to outlive the next draw's: false where one is not copied as is
 bool fallback_copy_writes(FallbackCompute& c) {
     const DescWriter& wr = dw();
-    c.writes.clear(), c.bufs.clear(), c.imgs.clear(), c.views.clear();
-    struct At { int kind; size_t at; };
-    std::vector<At> at;
-    at.reserve(wr.writes.size());
-    for (const VkWriteDescriptorSet& w : wr.writes) {
-        if (w.pNext) return false;
-        if (w.pImageInfo) {
+    for (const VkWriteDescriptorSet& w : wr.writes)
+        if (w.pImageInfo)
             for (uint32_t k = 0; k < w.descriptorCount; k++)   // (as bind_descriptors refuses)
                 if (w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
                     (!w.pImageInfo[k].sampler || (!dev.null_descriptor && !w.pImageInfo[k].imageView)))
                     return false;
-            at.push_back({1, c.imgs.size()});
-            c.imgs.insert(c.imgs.end(), w.pImageInfo, w.pImageInfo + w.descriptorCount);
-        } else if (w.pBufferInfo) {
-            at.push_back({2, c.bufs.size()});
-            c.bufs.insert(c.bufs.end(), w.pBufferInfo, w.pBufferInfo + w.descriptorCount);
-        } else if (w.pTexelBufferView) {
-            at.push_back({3, c.views.size()});
-            c.views.insert(c.views.end(), w.pTexelBufferView, w.pTexelBufferView + w.descriptorCount);
-        } else {
-            at.push_back({0, 0});
-        }
-        c.writes.push_back(w);
-    }
-    for (size_t i = 0; i < c.writes.size(); i++) {   // (pointed at the copies once all are in: the vectors no longer move)
-        VkWriteDescriptorSet& w = c.writes[i];
-        w.pImageInfo = at[i].kind == 1 ? c.imgs.data() + at[i].at : nullptr;
-        w.pBufferInfo = at[i].kind == 2 ? c.bufs.data() + at[i].at : nullptr;
-        w.pTexelBufferView = at[i].kind == 3 ? c.views.data() + at[i].at : nullptr;
-    }
-    return true;
+    return fallback_writes_copy(wr.writes, c.writes, c.bufs, c.imgs, c.views);
 }
 
 /// A program without push descriptors: a set of the recording's pool written now with draw()'s descriptors (bind_descriptors'
@@ -16039,7 +16112,8 @@ bool fallback_keep(Program& p, const DrawArgs& d, uint32_t slot) {
 /// for, draws the batch first and is then made again from its start, alone. (longshot) Not while a MeshBatch is open: the draw
 /// joins that instead (mesh_batch_join), never both
 enum BatchTake { kNot, kTaken, kRedone };
-BatchTake fallback_batch_take(VkCommandBuffer cmd, NvnState& s, Program& p, const DrawArgs& d) {
+BatchTake fallback_batch_take(VkCommandBuffer cmd, NvnState& s, Program& p, const DrawArgs& d, bool desc_keep, uint64_t reg_gen,
+                              uint64_t ub_gen, uint64_t dgen, uint64_t pgen) {
     if (fallback_batch_records || !fallback_overlap_on() || fallback_no_batch) return kNot;
     auto& batch = fallback_batch();
     const bool mesh_open = mesh_bp_open();   // (MeshBatch's; constant false off Apple)
@@ -16052,6 +16126,11 @@ BatchTake fallback_batch_take(VkCommandBuffer cmd, NvnState& s, Program& p, cons
         auto& comps = fallback_computes();
         if (comps.size() < batch.size()) comps.resize(batch.size());
         std::swap(comps[batch.size() - 1], fallback_kept());
+        auto& descs = fallback_descs();
+        if (descs.size() < batch.size()) descs.resize(batch.size());
+        FallbackDescriptors& kept = descs[batch.size() - 1];
+        kept.valid = false;
+        if (desc_keep) fallback_desc_save(kept, p, reg_gen, ub_gen, dgen, pgen);
         fallback_draw_offset = 0;
         st_fb_batched.fetch_add(1, std::memory_order_relaxed);
         return kTaken;
@@ -17998,6 +18077,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     HT_SCOPE_DRAW("draw");
 #endif
     const int lean_mode = draw_overhead_lean_mode;
+    const size_t replay_batch = std::exchange(fallback_replay, ~size_t{0});   // (RX_VK_FALLBACK_OVERLAP: the batch member replayed)
     // (PROF_HOT stays on whatever the switch: the regular "a frame's replay time" line, the slow-frame log, the frame trace
     // and the performance summary all read PROF_DRAW/DESC/PIPE/PROGRAM/CMDS, and the per-draw phases are sampled already)
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
@@ -18657,14 +18737,22 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                            (!p.fallback || dw().prog == &p) &&
                            // (SegBind: never a set holding a gathered snapshot, nor one over pieces since gpu_bind_stamp() moved)
                            (!kMacPaths || (!cb.desc.seg_gathered && (!cb.desc.seg_pieces || cb.desc.seg_stamp == gpu_bind_stamp())));
-    const bool ubo_delta = !same_desc && desc_delta_on() && !no_reuse && !early_rebind &&
-                           !prev_depth_fb && !may_depth_fb && cb.desc.valid && cb.desc.prog == &p &&
-                           cb.desc.dgen == dgen && cb.desc.pgen == pgen &&
-                           (slotgen ? cb.desc.fp_on && desc_slots_kept(cb.desc, reg_gen) : cb.desc.reg == reg_gen) &&
-                           dw().prog == &p && dw().build_id == cb.desc.build_id &&
-                           dw().ubo_delta_safe && !dw().ubo_entries.empty() &&
-                           desc_stages_match(cb.desc, s, p, true) && !dump_on() && !watched(p.key);
-    if (p.fallback && !same_desc && dw().prog != &p && cb.desc.valid && cb.desc.prog == &p) {
+    bool ubo_delta = !same_desc && desc_delta_on() && !no_reuse && !early_rebind &&
+                     !prev_depth_fb && !may_depth_fb && cb.desc.valid && cb.desc.prog == &p &&
+                     cb.desc.dgen == dgen && cb.desc.pgen == pgen &&
+                     (slotgen ? cb.desc.fp_on && desc_slots_kept(cb.desc, reg_gen) : cb.desc.reg == reg_gen) &&
+                     dw().prog == &p && dw().build_id == cb.desc.build_id &&
+                     dw().ubo_delta_safe && !dw().ubo_entries.empty() &&
+                     desc_stages_match(cb.desc, s, p, true) && !dump_on() && !watched(p.key);
+    // (RX_VK_FALLBACK_OVERLAP: a batched fallback draw's graphics replay keeps the descriptors its build for the batch
+    // made: its compute entry already used them, and every generation they were built from is checked)
+    const bool batch_desc = !same_desc && !no_reuse && !early_rebind && !prev_depth_fb && !may_depth_fb && !dump_on() &&
+                            !probe_on() && !kMacPaths && replay_batch != ~size_t{0} &&
+                            replay_batch < fallback_computes().size() && replay_batch < fallback_descs().size() &&
+                            fallback_computes()[replay_batch].p == &p &&
+                            fallback_desc_kept(fallback_descs()[replay_batch], reg_gen, ub_gen, dgen, pgen);
+    if (batch_desc) ubo_delta = false;
+    if (p.fallback && !same_desc && !batch_desc && dw().prog != &p && cb.desc.valid && cb.desc.prog == &p) {
         static std::atomic<int> told{0};
         if (told++ < 3) logf("vk: fallback: %016llx's descriptors built again after a dispatch", (unsigned long long)p.key);
     }
@@ -18679,25 +18767,30 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         ub_prog_key = 0;
     } else if (!same_desc) {
         PROF_HOT(PROF_DESC);
-        FINE_N(FC_BUILDS, 1);
         trace_tex_hit = nullptr, trace_tex_mask = 0;
-        ub_prog_key = p.key;   // (the mods' constant hooks: uniform_range)
-        build_descriptors(s, p);   // (textures first used here are uploaded by the recording's upload command buffer)
-        ub_prog_key = 0;
-        if (kMacPaths && seg_build().lost) SKIP_HERE();   // (SegBind: a piece array or a gather it needs could not be made: seg_lost)
-        FINE_N(FC_WRITES, (int64_t)dw().writes.size());
-        static std::string last_logged;
-        if (dump_on()) {
-            char head[256];
-            int hn = snprintf(head, sizeof head, "prog %016llx %ux%u:", (unsigned long long)p.key, at.width, at.height);
-            for (int i = 0; i < at.n && hn < 200; i++)   // (the targets' NVN formats and the views' Vulkan ones)
-                if (at.color[i])
-                    hn += snprintf(head + hn, sizeof head - hn, " c%d:#%u/n%#x/v%d", i, at.color[i]->id,
-                                   s.rt.has_cview[i] && s.rt.cview[i].set_format ? (int)s.rt.cview[i].format
-                                                                                 : (int)s.rt.color[i]->d.format,
-                                   (int)at.color_format[i]);
-            if (last_logged != head + dump_inputs())
-                last_logged = head + dump_inputs(), logf("vk: dump-in %03d draw %s", dump_seq(), last_logged.c_str());
+        if (batch_desc) {
+            fallback_desc_restore(fallback_descs()[replay_batch], p);
+            st_fb_descs_kept.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            FINE_N(FC_BUILDS, 1);
+            ub_prog_key = p.key;   // (the mods' constant hooks: uniform_range)
+            build_descriptors(s, p);   // (textures first used here are uploaded by the recording's upload command buffer)
+            ub_prog_key = 0;
+            if (kMacPaths && seg_build().lost) SKIP_HERE();   // (SegBind: a piece array or a gather it needs could not be made: seg_lost)
+            FINE_N(FC_WRITES, (int64_t)dw().writes.size());
+            static std::string last_logged;
+            if (dump_on()) {
+                char head[256];
+                int hn = snprintf(head, sizeof head, "prog %016llx %ux%u:", (unsigned long long)p.key, at.width, at.height);
+                for (int i = 0; i < at.n && hn < 200; i++)   // (the targets' NVN formats and the views' Vulkan ones)
+                    if (at.color[i])
+                        hn += snprintf(head + hn, sizeof head - hn, " c%d:#%u/n%#x/v%d", i, at.color[i]->id,
+                                       s.rt.has_cview[i] && s.rt.cview[i].set_format ? (int)s.rt.cview[i].format
+                                                                                     : (int)s.rt.color[i]->d.format,
+                                       (int)at.color_format[i]);
+                if (last_logged != head + dump_inputs())
+                    last_logged = head + dump_inputs(), logf("vk: dump-in %03d draw %s", dump_seq(), last_logged.c_str());
+            }
         }
     }
     if (dump_on()) log_dump_draw(s, p, d);
@@ -18973,7 +19066,12 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         fallback_draw_records = fallback_batch_records;
         fallback_draw_id = 0, fallback_draw_count = 1;
         fallback_rotation = FallbackRotation(fallback_batch_area);
-    } else if (const BatchTake took = p.fallback && d.mesh ? fallback_batch_take(cmd, s, p, d) : kNot; took != kNot) {
+    } else if (const BatchTake took = p.fallback && d.mesh
+                    ? fallback_batch_take(cmd, s, p, d,
+                                          !no_reuse && !early_rebind && !prev_depth_fb && !may_depth_fb && !depth_fb && !dump_on() &&
+                                              !probe_on() && !kMacPaths,
+                                          reg_gen, ub_gen, dgen, pgen)
+                    : kNot; took != kNot) {
         // (in the batch, its compute kept as fallback_record's would have been, or made again after it. Not drawn here: its
         // after-draw work (a mod's history blend and afterDraw effects, a dump's pass end, ray tracing's) runs once, after the
         // draw, where draw() is called for it again: at the batch's end, or just now, alone)
@@ -24823,13 +24921,16 @@ void fallback_batch_flush(VkCommandBuffer cmd) {
         else if (narrow) other_work_since_barrier = prev_other;
         descriptors_disturbed();   // (what this pushed and bound is not what the next draw's caches think)
     }
-    for (FallbackPending& e : run) {
+    for (size_t i = 0; i < run.size(); i++) {
+        FallbackPending& e = run[i];
         fallback_batch_records = e.records;
         fallback_payload_address = e.payload_address, fallback_records_address = e.records_address;
         fallback_indirect_input = e.indirect_input;
         fallback_draw_offset = e.offset;
         fallback_batch_area = e.area;
+        fallback_replay = i;   // (the member replayed: draw() keeps the descriptors its batch's build made)
         draw(cmd, e.s, e.d);
+        fallback_replay = ~size_t{0};
     }
     fallback_batch_records = VK_NULL_HANDLE, fallback_batch_area = 0;
     fallback_draw_offset = 0;
@@ -24839,9 +24940,9 @@ void fallback_batch_flush(VkCommandBuffer cmd) {
     if (const uint64_t frame = texture_frame_no(); frame >= told + 600) {
         told = frame;
         logf("vk: the mesh fallback's draws: %lld in %lld batches so far, their compute side by side; %lld drawn alone "
-             "(indirect, or records that may not fit a slice) (RX_VK_FALLBACK_OVERLAP)",
+             "(indirect, or records that may not fit a slice); %lld kept their descriptors for the draw (RX_VK_FALLBACK_OVERLAP)",
              (long long)st_fb_batched.load(std::memory_order_relaxed), (long long)st_fb_batches.load(std::memory_order_relaxed),
-             (long long)st_fb_alone.load(std::memory_order_relaxed));
+             (long long)st_fb_alone.load(std::memory_order_relaxed), (long long)st_fb_descs_kept.load(std::memory_order_relaxed));
     }
 }
 } // namespace mkwvk
