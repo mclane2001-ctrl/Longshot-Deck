@@ -1090,17 +1090,24 @@ VkImageView make_view(Texture* tex, VkImageViewType type, VkFormat f, VkImageAsp
     vi.components = cm;
     vi.subresourceRange = {aspect, level0, nlevels, layer0, nlayers};
     VkImageView v = VK_NULL_HANDLE;
+    const auto view_failed = [&](VkResult r) {
+        static std::atomic<int> told{0};
+        if (told++ < 16)
+            logf("vk: image view creation failed (VkResult %d): texture image %#llx, format %d -> %d, type %d, aspect %#x, "
+                 "usage %#x, levels %u+%u, layers %u+%u", (int)r, (unsigned long long)(uintptr_t)tex->image,
+                 (int)tex->format, (int)f, (int)type, aspect, usage, level0, nlevels, layer0, nlayers);
+    };
     const VkResult first = vkCreateImageView(dev.device, &vi, nullptr, &v);
     if (result) *result = first;
     if (first == VK_SUCCESS) return v;
-    if (!block_view || nlayers == 1) return VK_NULL_HANDLE;
+    if (!block_view || nlayers == 1) { view_failed(first); return VK_NULL_HANDLE; }
     // (Vulkan 1.1 says a block-texel view is of a single layer; some drivers hold to it)
     vi.subresourceRange.layerCount = 1;
     if (vi.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     const VkResult last = vkCreateImageView(dev.device, &vi, nullptr, &v);
     if (result) *result = last == VK_SUCCESS || (first != VK_ERROR_OUT_OF_HOST_MEMORY && first != VK_ERROR_OUT_OF_DEVICE_MEMORY)
                               ? last : first;
-    if (last != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (last != VK_SUCCESS) { view_failed(last); return VK_NULL_HANDLE; }
     return v;
 }
 
@@ -5136,8 +5143,9 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                  (ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT, x.usage = ci.usage, create_image(ci, x.image, x.allocation)))) {
         static int logged;
         if (logged++ < 16)
-            logf("vk: image %ux%ux%u x%u levels %u format %d (NVN %#x) not made", x.width, x.height, x.depth, x.layers,
-                 x.levels, (int)x.format, d.format);
+            logf("vk: image %ux%ux%u x%u levels %u format %d (NVN %#x) not made (guest %#llx, usage %#x, target %d)",
+                 x.width, x.height, x.depth, x.layers, x.levels, (int)x.format, d.format,
+                 (unsigned long long)t->gpu, x.usage, (int)d.target);
         return nullptr;
     }
     if (pool_key && x.image && !x.sparse && !in_textures && !from_output_trial &&
@@ -6979,9 +6987,9 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
             static int logged;
             if (logged++ < 16)
                 logf("vk: view of texture %#llx (%ux%u, vk %d, usage %#x) as vk %d type %d usage %#x "
-                     "levels %u+%u layers %u+%u not made",
+                     "levels %u+%u layers %u+%u not made (VkResult %d)",
                      (unsigned long long)tex->gpu, tex->width, tex->height, (int)tex->format, tex->usage,
-                     (int)f, (int)type, usage, level0, nlevels, layer0, nlayers);
+                     (int)f, (int)type, usage, level0, nlevels, layer0, nlayers, (int)*result);
         }
         return view;
     });
