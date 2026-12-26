@@ -574,23 +574,49 @@ static uint64_t scratch_map(uint64_t size, uint64_t lr) {
     return r;
 }
 /* (longshot) nvnBufferMap answering 0: the game may write at it unchecked (thread PlacementMgr crashed writing at guest
-   0xa0, Kakariko and Castle Town). Which 0 it was (no buffer, or a pool with no storage: virtual, finalized or
-   reused), and who asked, the first 4 times: a warning, so it stands out above a crash that follows. */
-static void map_null(const Ctx *c, const char *why, const nvn_buffer *o, const nvn_pool *pool) {
-    static volatile LONG told;
-    if (InterlockedIncrement(&told) > 4) return;
+   0xa0, Kakariko and Castle Town). Which 0 it was (no buffer, a finalized/reused buffer or pool, a virtual or
+   uninitialized pool, or a pool with no storage), and who asked: a warning, the first 4 of each kind, so a common
+   first cause does not hide another. */
+enum map_null_kind {
+    MAP_NULL_NO_BUFFER, MAP_NULL_FINALIZED_BUFFER, MAP_NULL_FINALIZED_POOL, MAP_NULL_UNKNOWN_POOL, MAP_NULL_VIRTUAL_POOL,
+    MAP_NULL_NO_STORAGE, MAP_NULL_KINDS
+};
+static void map_null(const Ctx *c, enum map_null_kind kind, const char *why, const nvn_buffer *o, const nvn_pool *pool) {
+    static volatile LONG told[MAP_NULL_KINDS];
+    if (kind < 0 || kind >= MAP_NULL_KINDS || InterlockedIncrement(&told[kind]) > 4) return;
     hos_log_at(HOS_LOG_WARN,
-               "nvn: nvnBufferMap of %s (lr %#llx, buffer %#llx magic %#x, pool %#llx magic %#x flags %#x size %#llx): 0",
+               "nvn: nvnBufferMap of %s (lr %#llx, buffer %#llx magic %#x size %#llx off %#llx, pool %#llx magic %#x "
+               "flags %#x size %#llx mem %#llx): 0",
                why, (unsigned long long)c->x[30], (unsigned long long)c->x[0], o ? o->magic : 0u,
+               (unsigned long long)(o ? o->size : 0), (unsigned long long)(o ? (uint64_t)o->off : 0),
                (unsigned long long)h2g(pool), pool ? pool->magic : 0u, pool ? pool->flags : 0u,
-               (unsigned long long)(pool ? pool->size : 0));
+               (unsigned long long)(pool ? pool->size : 0), (unsigned long long)(pool ? pool->mem : 0));
 }
 NV(nvnBufferMap) {
-    if (!c->x[0]) { map_null(c, "no buffer", NULL, NULL); RET(0); return; }   /* (before P(0): see no_pool) */
+    if (!c->x[0]) { map_null(c, MAP_NULL_NO_BUFFER, "no buffer", NULL, NULL); RET(0); return; }   /* (before P(0): see no_pool) */
     const nvn_buffer *o = (const nvn_buffer *)P(0);
     if (!o->pool) { RET(scratch_map(o->size ? o->size : 0x1000, c->x[30])); return; }
     const nvn_pool *pool = POOL(o->pool);
-    if (!pool->mem) { map_null(c, "a pool with no storage", o, pool); RET(0); return; }
+    if (o->magic != NVN_MAGIC('B', 'U', 'F', 0)) {
+        map_null(c, MAP_NULL_FINALIZED_BUFFER, "a finalized or reused buffer", o, pool);
+        RET(0);
+        return;
+    }
+    if (pool->magic != NVN_MAGIC('P', 'O', 'O', 'L')) {
+        /* (a finalized pool keeps mem: without this check a stale pool mapped its old storage) */
+        if (!pool->magic) map_null(c, MAP_NULL_FINALIZED_POOL, "a finalized or reused pool", o, pool);
+        else map_null(c, MAP_NULL_UNKNOWN_POOL, "a pool of another kind", o, pool);
+        RET(0);
+        return;
+    }
+    if (!pool->mem) {
+        if (pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)
+            map_null(c, MAP_NULL_VIRTUAL_POOL, "a virtual pool", o, pool);
+        else
+            map_null(c, MAP_NULL_NO_STORAGE, "a pool with no storage", o, pool);
+        RET(0);
+        return;
+    }
     RET(pool->mem + (uint64_t)o->off);
 }
 NV(nvnBufferGetAddress) {
