@@ -24183,7 +24183,25 @@ void pipeline_cache_play() {
                      dropped_modules);
         }
 #if defined(__GLIBC__)
-        if (dropped_modules) malloc_trim(0);
+        // (longshot) Play start is the first moment after the startup workers and their precompiles have let go of what
+        // they made: on a cold cache the glibc arenas can hold gigabytes of freed pages (their translations, the shader
+        // modules given back), and glibc keeps those pages mapped until a trim. texture_frame() first trims at present
+        // 600 (or 600 while Linux pressure is on), after the game has loaded its first scene and pushed the machine
+        // over the memory it has. Return the free pages now, once, under the same malloc_trim_mb threshold the frame
+        // worker uses (0 Auto: 192 MB, 64 MB under Linux pressure; 1: never), so a warm cache with little free pays
+        // nothing. Dropping shader modules above still trims at once, as before.
+        const uint64_t trim_mb = s.malloc_trim_mb > 0 ? (uint64_t)s.malloc_trim_mb - 1 : 192;   // (0 Auto, else n + 1)
+        const uint64_t threshold_mb = over && trim_mb > 64 ? 64 : trim_mb;
+        const struct mallinfo2 a = mallinfo2();
+        const uint64_t free_mb = (uint64_t)(a.fordblks >> 20);
+        if (dropped_modules || (threshold_mb && free_mb >= threshold_mb)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            malloc_trim(0);
+            const uint64_t now_free_mb = (uint64_t)(mallinfo2().fordblks >> 20);
+            logf("vk: malloc_trim: play start: %llu MB free in the arenas before, %llu MB now (%.0f ms)",
+                 (unsigned long long)free_mb, (unsigned long long)now_free_mb,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
 #endif
     }
 #endif

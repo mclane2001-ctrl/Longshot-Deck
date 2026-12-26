@@ -370,7 +370,9 @@ TEST_CASE("the pressure read each frame, its shortfall given back by the imports
          {"#ifdef __linux__", "const uint64_t total_bytes = (uint64_t)ram_total_mb() << 20;",
           "linux_pressure::should_drop_modules(total_bytes, over, setting_choice(s.keep_shader_modules).c_str(),\n"
           "                                                setting_choice(s.drop_shader_modules).c_str(), !programs_load_at_create())",
-          "program_cache_drop_modules()", "if (dropped_modules) malloc_trim(0);"}},
+          "program_cache_drop_modules()", "s.malloc_trim_mb > 0 ? (uint64_t)s.malloc_trim_mb - 1 : 192",
+          "over && trim_mb > 64 ? 64 : trim_mb", "mallinfo2()", "dropped_modules || (threshold_mb && free_mb >= threshold_mb)",
+          "malloc_trim(0)", "vk: malloc_trim: play start:"}},
         {&draw, "void precompile_run(",
          {"wanted_variants.insert(mix(n->prog, n->variant))", "if (!p.compute && wanted_variants.count(mix(p.key, p.variant))) program_cache_note_built(p);"}},
         {&draw, "void precompile_at_create(",
