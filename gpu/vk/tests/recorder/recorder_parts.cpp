@@ -22,6 +22,10 @@ static bool g_in_gate = false;
 static std::vector<std::string> g_log;   // (what reached the driver, in order)
 static std::thread::id g_main_id;
 static bool g_off_main = true;           // (every end and submit made off the main thread)
+static std::atomic<int> g_now_calls{0};
+static void count_now_main() {
+    if (std::this_thread::get_id() == g_main_id) g_now_calls.fetch_add(1, std::memory_order_relaxed);
+}
 static int g_slot_fail_at = 0, g_slot_calls = 0;
 static VkResult g_slot_failure = VK_ERROR_OUT_OF_HOST_MEMORY;
 constexpr float kGated = 7.0f;
@@ -594,6 +598,61 @@ static int run_case(const std::string& c) {
         gate(true);
         if (!rec::wait_part(a)) fail("the part not submitted once let go");
         if (rec::take_flush_owed()) fail("a met wait owed a flush");
+    } else if (c == "wait_clock") {   // (an unbounded wait reads the clock only at its start and for its stats; a bounded one still deducts)
+        watchdog("the wait clock checks did not complete");
+        gate(false);
+        replay_mu.lock();
+        const uint64_t a = part(kA, {kGated});
+        replay_mu.unlock();
+        std::thread open_a([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            gate(true);
+        });
+        g_now_calls.store(0, std::memory_order_relaxed);
+        rec::g_test_now_ns = count_now_main;
+        const bool met_a = rec::wait_part(a);
+        rec::g_test_now_ns = nullptr;
+        open_a.join();
+        if (!met_a) fail("an unbounded wait_part came back unmet after the part was submitted");
+        if (const int calls = g_now_calls.load(std::memory_order_relaxed); calls != 2)
+            fail("an unbounded wait_part read the clock " + std::to_string(calls) + " times (expected its start and stats end)");
+        if (!soon(idle)) fail("the first wait_clock part did not reach the driver");
+
+        gate(false);
+        replay_mu.lock();
+        const uint64_t b = part(kB, {kGated});
+        replay_mu.unlock();
+        const auto done_b = [b] { return rec::g_rec.parts_done.load(std::memory_order_seq_cst) >= b; };
+        std::thread open_b([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            gate(true);
+        });
+        uint64_t unbounded = UINT64_MAX;
+        g_now_calls.store(0, std::memory_order_relaxed);
+        rec::g_test_now_ns = count_now_main;
+        const bool met_b = rec::wait_submitted(done_b, unbounded);
+        rec::g_test_now_ns = nullptr;
+        open_b.join();
+        if (!met_b) fail("an unbounded wait_submitted came back unmet after the part was submitted");
+        if (unbounded != UINT64_MAX) fail("an unbounded wait_submitted changed its timeout");
+        if (const int calls = g_now_calls.load(std::memory_order_relaxed); calls != 2)
+            fail("an unbounded wait_submitted read the clock " + std::to_string(calls) + " times (expected its start and stats end)");
+        if (!soon(idle)) fail("the second wait_clock part did not reach the driver");
+
+        gate(false);
+        replay_mu.lock();
+        const uint64_t c_part = part(kC, {kGated});
+        replay_mu.unlock();
+        const auto done_c = [c_part] { return rec::g_rec.parts_done.load(std::memory_order_seq_cst) >= c_part; };
+        uint64_t bounded = 30000000ull;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (rec::wait_submitted(done_c, bounded)) fail("a bounded wait_submitted came back met while its part was held");
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ms < 25 || ms > 1000) fail("a 30 ms wait_submitted came back after " + std::to_string(ms) + " ms");
+        if (bounded != 0) fail("a bounded wait_submitted did not deduct the time waited: " + std::to_string(bounded) + " ns left");
+        gate(true);
+        if (!rec::wait_part(c_part)) fail("the bounded wait_clock part was not submitted once let go");
+        if (!soon(idle)) fail("the bounded wait_clock part did not reach the driver");
     } else if (c == "target") {   // (the flush owed sent by the part waited for)
         watchdog("the parts were not submitted");
         gate(false);
@@ -616,7 +675,7 @@ static int run_case(const std::string& c) {
 }
 
 TEST_CASE("the hand-off by part") {
-    const char* ok[] = {"handoff", "settle", "queue", "slot", "slot_begin", "slot_begin_off", "timeout", "target", "retired",
+    const char* ok[] = {"handoff", "settle", "queue", "slot", "slot_begin", "slot_begin_off", "timeout", "wait_clock", "target", "retired",
                         "retired_off", "retired_drain", "retired_unrun", "retired_unpublished", "retired_no_recorder", "retired_on",
                         "reaper_retired", "reaper_retired_off", "reaper_retired_parent_off", "reaper_retired_unrun",
                         "env_retired_on", "env_retired_off", "env_reaper_retired_on", "env_reaper_retired_off",

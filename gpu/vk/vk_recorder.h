@@ -398,7 +398,13 @@ inline void cpu_pause() {
     _mm_pause();
 #endif
 }
+#ifdef RX_REC_TEST_HOOKS
+inline void (*g_test_now_ns)() = nullptr;   // (tests: called by now_ns before reading the clock)
+#endif
 inline uint64_t now_ns() {
+#ifdef RX_REC_TEST_HOOKS
+    if (g_test_now_ns) g_test_now_ns();
+#endif
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 /// (set by vk_replay.cpp: the recorder thread's name and priority, which need windows.h)
@@ -602,7 +608,8 @@ struct Recorder {
         const uint64_t t0 = now_ns();
         const uint64_t until = timeout_ns > UINT64_MAX - t0 ? UINT64_MAX : t0 + timeout_ns;
         bool ok = false;
-        const auto over = [&] { return queue_escaped() || now_ns() >= until; };
+        // (an unbounded or saturated deadline cannot be reached: the loops check only whether the recorder waits on this thread)
+        const auto over = [&] { return queue_escaped() || (until != UINT64_MAX && now_ns() >= until); };
         for (uint32_t i = 0; i < 2048 && !(ok = done()) && !((i & 63) == 63 && over()); i++) cpu_pause();
         if (!ok && !over()) {
             part_waiters.fetch_add(1, std::memory_order_seq_cst);
@@ -830,10 +837,23 @@ inline bool Recorder::idle(uint64_t r, uint64_t& seen, uint64_t& last_log) {
 }
 inline void fast_pod_sentinel(const Packet*) { recorder_fatal("fast_pod_sentinel called indirectly"); }
 #ifdef VKAPI_PTR
+struct PodCb { VkCommandBuffer cb; };
 struct PodCbU32 { VkCommandBuffer cb; uint32_t a; };
 struct PodCbU32x2 { VkCommandBuffer cb; uint32_t a, b; };
 struct PodCbU32x3 { VkCommandBuffer cb; uint32_t a, b, c; };
 struct PodCbU32x4 { VkCommandBuffer cb; uint32_t a, b, c, d; };
+struct PodCbU32x5 { VkCommandBuffer cb; uint32_t a, b, c, d, e; };
+struct PodCbF32 { VkCommandBuffer cb; float a; };
+struct PodCbBufOff { VkCommandBuffer cb; VkBuffer buf; VkDeviceSize off; };
+struct PodCbBufOffU32x2 { VkCommandBuffer cb; VkBuffer buf; VkDeviceSize off; uint32_t a, b; };
+struct PodCbBufOffBufOffU32x2 { VkCommandBuffer cb; VkBuffer buf; VkDeviceSize off; VkBuffer cbuf; VkDeviceSize coff; uint32_t a, b; };
+struct PodCbBufOff2U32 { VkCommandBuffer cb; VkBuffer buf; VkDeviceSize off, size; uint32_t data; };
+struct PodCbBindIndex2 { VkCommandBuffer cb; VkBuffer buf; VkDeviceSize off, size; VkIndexType it; };
+struct PodCbQueryU32 { VkCommandBuffer cb; VkQueryPool pool; uint32_t a; };
+struct PodCbQueryU32x2 { VkCommandBuffer cb; VkQueryPool pool; uint32_t a, b; };
+struct PodCbWriteMarker { VkCommandBuffer cb; uint32_t stage; VkBuffer buf; VkDeviceSize off; uint32_t marker; };
+struct PodCbWriteTs { VkCommandBuffer cb; VkPipelineStageFlags2 stage; VkQueryPool pool; uint32_t query; };
+struct PodCbCopyQuery { VkCommandBuffer cb; VkQueryPool pool; uint32_t first, n; VkBuffer dst; VkDeviceSize off, stride; uint32_t flags; };
 struct PodDrawIndexed { VkCommandBuffer cb; uint32_t a, b, c; int32_t d; uint32_t e; };
 struct PodBindPipeline { VkCommandBuffer cb; VkPipelineBindPoint bp; VkPipeline pipe; };
 struct PodBindIndexBuffer { VkCommandBuffer cb; VkBuffer buf; VkDeviceSize off; VkIndexType it; };
@@ -958,6 +978,132 @@ inline void dispatch_fast(const Packet* p) {
     case OP_vkCmdSetRasterizerDiscardEnable: {
         const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
         ::vkx::vkCmdSetRasterizerDiscardEnable(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdEndRendering: {
+        const auto* a = reinterpret_cast<const PodCb*>(p + 1);
+        ::vkx::vkCmdEndRendering(a->cb);
+        break;
+    }
+    case OP_vkCmdSetStencilCompareMask: {
+        const auto* a = reinterpret_cast<const PodCbU32x2*>(p + 1);
+        ::vkx::vkCmdSetStencilCompareMask(a->cb, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdSetStencilWriteMask: {
+        const auto* a = reinterpret_cast<const PodCbU32x2*>(p + 1);
+        ::vkx::vkCmdSetStencilWriteMask(a->cb, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdSetStencilOp: {
+        const auto* a = reinterpret_cast<const PodCbU32x5*>(p + 1);
+        ::vkx::vkCmdSetStencilOp(a->cb, a->a, static_cast<VkStencilOp>(a->b), static_cast<VkStencilOp>(a->c),
+                                 static_cast<VkStencilOp>(a->d), static_cast<VkCompareOp>(a->e));
+        break;
+    }
+    case OP_vkCmdSetLineWidth: {
+        const auto* a = reinterpret_cast<const PodCbF32*>(p + 1);
+        ::vkx::vkCmdSetLineWidth(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetDepthCompareOp: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetDepthCompareOp(a->cb, static_cast<VkCompareOp>(a->a));
+        break;
+    }
+    case OP_vkCmdSetPolygonModeEXT: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetPolygonModeEXT(a->cb, static_cast<VkPolygonMode>(a->a));
+        break;
+    }
+    case OP_vkCmdSetDepthClampEnableEXT: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetDepthClampEnableEXT(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetAlphaToCoverageEnableEXT: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetAlphaToCoverageEnableEXT(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdDrawIndirect: {
+        const auto* a = reinterpret_cast<const PodCbBufOffU32x2*>(p + 1);
+        ::vkx::vkCmdDrawIndirect(a->cb, a->buf, a->off, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdDrawIndexedIndirect: {
+        const auto* a = reinterpret_cast<const PodCbBufOffU32x2*>(p + 1);
+        ::vkx::vkCmdDrawIndexedIndirect(a->cb, a->buf, a->off, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdDrawMeshTasksIndirectEXT: {
+        const auto* a = reinterpret_cast<const PodCbBufOffU32x2*>(p + 1);
+        ::vkx::vkCmdDrawMeshTasksIndirectEXT(a->cb, a->buf, a->off, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdDrawIndirectCount: {
+        const auto* a = reinterpret_cast<const PodCbBufOffBufOffU32x2*>(p + 1);
+        ::vkx::vkCmdDrawIndirectCount(a->cb, a->buf, a->off, a->cbuf, a->coff, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdDrawIndexedIndirectCount: {
+        const auto* a = reinterpret_cast<const PodCbBufOffBufOffU32x2*>(p + 1);
+        ::vkx::vkCmdDrawIndexedIndirectCount(a->cb, a->buf, a->off, a->cbuf, a->coff, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdDrawMeshTasksIndirectCountEXT: {
+        const auto* a = reinterpret_cast<const PodCbBufOffBufOffU32x2*>(p + 1);
+        ::vkx::vkCmdDrawMeshTasksIndirectCountEXT(a->cb, a->buf, a->off, a->cbuf, a->coff, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdDispatch: {
+        const auto* a = reinterpret_cast<const PodCbU32x3*>(p + 1);
+        ::vkx::vkCmdDispatch(a->cb, a->a, a->b, a->c);
+        break;
+    }
+    case OP_vkCmdDispatchIndirect: {
+        const auto* a = reinterpret_cast<const PodCbBufOff*>(p + 1);
+        ::vkx::vkCmdDispatchIndirect(a->cb, a->buf, a->off);
+        break;
+    }
+    case OP_vkCmdFillBuffer: {
+        const auto* a = reinterpret_cast<const PodCbBufOff2U32*>(p + 1);
+        ::vkx::vkCmdFillBuffer(a->cb, a->buf, a->off, a->size, a->data);
+        break;
+    }
+    case OP_vkCmdBindIndexBuffer2KHR: {
+        const auto* a = reinterpret_cast<const PodCbBindIndex2*>(p + 1);
+        ::vkx::vkCmdBindIndexBuffer2KHR(a->cb, a->buf, a->off, a->size, a->it);
+        break;
+    }
+    case OP_vkCmdBeginQuery: {
+        const auto* a = reinterpret_cast<const PodCbQueryU32x2*>(p + 1);
+        ::vkx::vkCmdBeginQuery(a->cb, a->pool, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdEndQuery: {
+        const auto* a = reinterpret_cast<const PodCbQueryU32*>(p + 1);
+        ::vkx::vkCmdEndQuery(a->cb, a->pool, a->a);
+        break;
+    }
+    case OP_vkCmdWriteBufferMarkerAMD: {
+        const auto* a = reinterpret_cast<const PodCbWriteMarker*>(p + 1);
+        ::vkx::vkCmdWriteBufferMarkerAMD(a->cb, static_cast<VkPipelineStageFlagBits>(a->stage), a->buf, a->off, a->marker);
+        break;
+    }
+    case OP_vkCmdWriteTimestamp2: {
+        const auto* a = reinterpret_cast<const PodCbWriteTs*>(p + 1);
+        ::vkx::vkCmdWriteTimestamp2(a->cb, a->stage, a->pool, a->query);
+        break;
+    }
+    case OP_vkCmdResetQueryPool: {
+        const auto* a = reinterpret_cast<const PodCbQueryU32x2*>(p + 1);
+        ::vkx::vkCmdResetQueryPool(a->cb, a->pool, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdCopyQueryPoolResults: {
+        const auto* a = reinterpret_cast<const PodCbCopyQuery*>(p + 1);
+        ::vkx::vkCmdCopyQueryPoolResults(a->cb, a->pool, a->first, a->n, a->dst, a->off, a->stride, a->flags);
         break;
     }
     case OP_vkCmdPushConstants: {
@@ -1396,10 +1542,11 @@ inline bool wait_part(uint64_t ticket) {
 template <class P>
 inline bool wait_submitted(P done, uint64_t& timeout_ns) {
     if (!parts_wanted() || t_recorder) return true;
+    if (timeout_ns == UINT64_MAX) return g_rec.wait_until(done, B_PART, timeout_ns);
     const uint64_t t0 = now_ns();
     const bool ok = g_rec.wait_until(done, B_PART, timeout_ns);
     const uint64_t spent = now_ns() - t0;
-    if (timeout_ns != UINT64_MAX) timeout_ns = spent < timeout_ns ? timeout_ns - spent : 0;
+    timeout_ns = spent < timeout_ns ? timeout_ns - spent : 0;
     return ok;
 }
 /// (parts, the recorder's part_submit) whether a wait for the parts ended unmet since the last call: what is held is to be sent
@@ -1772,6 +1919,95 @@ inline bool fast_pack_v(OpTag<OP_vkCmdSetDepthBoundsTestEnable>, VkCommandBuffer
 inline bool fast_pack_v(OpTag<OP_vkCmdSetRasterizerDiscardEnable>, VkCommandBuffer cb, VkBool32 v) {
     return try_fast_pod(OP_vkCmdSetRasterizerDiscardEnable, PodCbU32{cb, v});
 }
+inline bool fast_pack_v(OpTag<OP_vkCmdEndRendering>, VkCommandBuffer cb) {
+    return try_fast_pod(OP_vkCmdEndRendering, PodCb{cb});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetStencilCompareMask>, VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) {
+    return try_fast_pod(OP_vkCmdSetStencilCompareMask, PodCbU32x2{cb, static_cast<uint32_t>(f), v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetStencilWriteMask>, VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) {
+    return try_fast_pod(OP_vkCmdSetStencilWriteMask, PodCbU32x2{cb, static_cast<uint32_t>(f), v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetStencilOp>, VkCommandBuffer cb, VkStencilFaceFlags f, VkStencilOp failOp, VkStencilOp passOp,
+                        VkStencilOp depthFailOp, VkCompareOp compareOp) {
+    return try_fast_pod(OP_vkCmdSetStencilOp, PodCbU32x5{cb, static_cast<uint32_t>(f), static_cast<uint32_t>(failOp),
+                                                         static_cast<uint32_t>(passOp), static_cast<uint32_t>(depthFailOp),
+                                                         static_cast<uint32_t>(compareOp)});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetLineWidth>, VkCommandBuffer cb, float w) {
+    return try_fast_pod(OP_vkCmdSetLineWidth, PodCbF32{cb, w});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetDepthCompareOp>, VkCommandBuffer cb, VkCompareOp v) {
+    return try_fast_pod(OP_vkCmdSetDepthCompareOp, PodCbU32{cb, static_cast<uint32_t>(v)});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetPolygonModeEXT>, VkCommandBuffer cb, VkPolygonMode v) {
+    return try_fast_pod(OP_vkCmdSetPolygonModeEXT, PodCbU32{cb, static_cast<uint32_t>(v)});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetDepthClampEnableEXT>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetDepthClampEnableEXT, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetAlphaToCoverageEnableEXT>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetAlphaToCoverageEnableEXT, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDrawIndirect>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t count, uint32_t stride) {
+    return try_fast_pod(OP_vkCmdDrawIndirect, PodCbBufOffU32x2{cb, buf, off, count, stride});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDrawIndexedIndirect>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t count,
+                        uint32_t stride) {
+    return try_fast_pod(OP_vkCmdDrawIndexedIndirect, PodCbBufOffU32x2{cb, buf, off, count, stride});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDrawMeshTasksIndirectEXT>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t count,
+                        uint32_t stride) {
+    return try_fast_pod(OP_vkCmdDrawMeshTasksIndirectEXT, PodCbBufOffU32x2{cb, buf, off, count, stride});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDrawIndirectCount>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkBuffer cbuf,
+                        VkDeviceSize coff, uint32_t maxCount, uint32_t stride) {
+    return try_fast_pod(OP_vkCmdDrawIndirectCount, PodCbBufOffBufOffU32x2{cb, buf, off, cbuf, coff, maxCount, stride});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDrawIndexedIndirectCount>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkBuffer cbuf,
+                        VkDeviceSize coff, uint32_t maxCount, uint32_t stride) {
+    return try_fast_pod(OP_vkCmdDrawIndexedIndirectCount, PodCbBufOffBufOffU32x2{cb, buf, off, cbuf, coff, maxCount, stride});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDrawMeshTasksIndirectCountEXT>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off,
+                        VkBuffer cbuf, VkDeviceSize coff, uint32_t maxCount, uint32_t stride) {
+    return try_fast_pod(OP_vkCmdDrawMeshTasksIndirectCountEXT, PodCbBufOffBufOffU32x2{cb, buf, off, cbuf, coff, maxCount, stride});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDispatch>, VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    return try_fast_pod(OP_vkCmdDispatch, PodCbU32x3{cb, x, y, z});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDispatchIndirect>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off) {
+    return try_fast_pod(OP_vkCmdDispatchIndirect, PodCbBufOff{cb, buf, off});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdFillBuffer>, VkCommandBuffer cb, VkBuffer dst, VkDeviceSize off, VkDeviceSize size, uint32_t data) {
+    return try_fast_pod(OP_vkCmdFillBuffer, PodCbBufOff2U32{cb, dst, off, size, data});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdBindIndexBuffer2KHR>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkDeviceSize size,
+                        VkIndexType it) {
+    return try_fast_pod(OP_vkCmdBindIndexBuffer2KHR, PodCbBindIndex2{cb, buf, off, size, it});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdBeginQuery>, VkCommandBuffer cb, VkQueryPool pool, uint32_t query, VkQueryControlFlags flags) {
+    return try_fast_pod(OP_vkCmdBeginQuery, PodCbQueryU32x2{cb, pool, query, static_cast<uint32_t>(flags)});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdEndQuery>, VkCommandBuffer cb, VkQueryPool pool, uint32_t query) {
+    return try_fast_pod(OP_vkCmdEndQuery, PodCbQueryU32{cb, pool, query});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdWriteBufferMarkerAMD>, VkCommandBuffer cb, VkPipelineStageFlagBits stage, VkBuffer dst,
+                        VkDeviceSize off, uint32_t marker) {
+    return try_fast_pod(OP_vkCmdWriteBufferMarkerAMD,
+                        PodCbWriteMarker{cb, static_cast<uint32_t>(stage), dst, off, marker});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdWriteTimestamp2>, VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkQueryPool pool,
+                        uint32_t query) {
+    return try_fast_pod(OP_vkCmdWriteTimestamp2, PodCbWriteTs{cb, stage, pool, query});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdResetQueryPool>, VkCommandBuffer cb, VkQueryPool pool, uint32_t first, uint32_t count) {
+    return try_fast_pod(OP_vkCmdResetQueryPool, PodCbQueryU32x2{cb, pool, first, count});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdCopyQueryPoolResults>, VkCommandBuffer cb, VkQueryPool pool, uint32_t first, uint32_t count,
+                        VkBuffer dst, VkDeviceSize off, VkDeviceSize stride, VkQueryResultFlags flags) {
+    return try_fast_pod(OP_vkCmdCopyQueryPoolResults,
+                        PodCbCopyQuery{cb, pool, first, count, dst, off, stride, static_cast<uint32_t>(flags)});
+}
 
 template <auto& F, auto& PK, class Sig = std::remove_cv_t<std::remove_reference_t<decltype(F)>>>
 struct Route;
@@ -1794,14 +2030,7 @@ struct Value<F, OP, void(VKAPI_PTR*)(P...)> {
     static_assert(((!std::is_pointer_v<P> || !std::is_const_v<std::remove_pointer_t<P>>) && ...),
                   "a call with a pointer to data needs a packer of its own");
     static constexpr bool is_fast() {
-        return OP == OP_vkCmdBindPipeline || OP == OP_vkCmdDraw || OP == OP_vkCmdDrawIndexed ||
-               OP == OP_vkCmdDrawMeshTasksEXT || OP == OP_vkCmdBindIndexBuffer ||
-               OP == OP_vkCmdSetDepthTestEnable || OP == OP_vkCmdSetDepthWriteEnable ||
-               OP == OP_vkCmdSetCullMode || OP == OP_vkCmdSetFrontFace ||
-               OP == OP_vkCmdSetPrimitiveTopology || OP == OP_vkCmdSetPrimitiveRestartEnable ||
-               OP == OP_vkCmdSetStencilTestEnable || OP == OP_vkCmdSetStencilReference ||
-               OP == OP_vkCmdSetDepthBias || OP == OP_vkCmdSetDepthBiasEnable ||
-               OP == OP_vkCmdSetDepthBoundsTestEnable || OP == OP_vkCmdSetRasterizerDiscardEnable;
+        return true;   // (every V call has a fast_pack_v below: a new one without one fails to compile)
     }
     RX_REC_PACKER static void pack(P... p) {
         if constexpr (is_fast()) {

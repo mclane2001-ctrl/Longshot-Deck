@@ -243,7 +243,8 @@ pub(crate) fn mutex_lock(m: &Obj, me: Thread, lr: u64) -> bool {
             Err(owner) => seen = owner != 0,
         }
     }
-    spin(m, || m.owner.load(Relaxed) == 0);
+    // (and not owed to a waiter a signal woke: that one takes it first)
+    spin(m, || m.owner.load(Relaxed) == 0 && m.reserved.load(Relaxed) <= 0);
     if mutex_take(m, me) {
         m.count.store(1, Relaxed);
         return seen;
@@ -358,6 +359,9 @@ pub(crate) fn cv_signal(cv: &Obj) {
 /// BroadcastConditionVariable: every waiter wakes, each owed the mutex as a signal's one is.
 pub(crate) fn cv_broadcast(cv: &Obj) {
     hooks::chain(Chain::Signal, cv.key(), 0);
+    if cv.cv_waiting.load(SeqCst) == 0 && !crate::config(crate::SIGNAL_ALWAYS) {
+        return;
+    }
     let mut g = lock(&cv.lk);
     for _ in g.owed..g.waiters_in as usize {
         cv_reserve(&mut g);
@@ -564,6 +568,12 @@ pub(crate) fn sema_acquire_for(s: &Obj, ns: i64) -> bool {
     }
     let end = deadline(ns);
     hooks::chain(Chain::Wait, s.key(), 0);
+    // (the same short spin as an untimed acquire, before counting in as a waiter and sleeping)
+    spin(s, || s.state.load(Relaxed) > 0);
+    if sema_take(s) {
+        hooks::chain(Chain::Woke, s.key(), 0);
+        return true;
+    }
     let mut g = lock(&s.lk);
     s.waiters.fetch_add(1, SeqCst);
     let ok = loop {
@@ -652,14 +662,20 @@ pub(crate) fn rw_read(l: &Obj, me: Thread, try_only: bool) -> bool {
     if try_only {
         return false;
     }
+    spin(l, || l.state.load(Relaxed) >= 0);
+    if rw_read_take(l, me) {
+        return true;
+    }
     rw_wait(l, || rw_read_take(l, me));
     true
 }
 
 /// ReleaseReadLock; one with no reader in changes nothing.
 pub(crate) fn rw_unread(l: &Obj) {
-    let _ = l.state.try_update(SeqCst, SeqCst, |s| ((s & !RW_WRITER) > 0).then(|| s - 1));
-    rw_wake(l);
+    // (only the last reader, with no writer's own read left in, lets a waiter in: do not wake for one that does not)
+    if matches!(l.state.try_update(SeqCst, SeqCst, |s| ((s & !RW_WRITER) > 0).then(|| s - 1)), Ok(1)) {
+        rw_wake(l);
+    }
 }
 
 /// AcquireWriteLock (`try_only`: TryAcquireWriteLock): whether it has it.
@@ -674,6 +690,10 @@ pub(crate) fn rw_write(l: &Obj, me: Thread, try_only: bool) -> bool {
     if try_only {
         return false;
     }
+    spin(l, || l.state.load(Relaxed) == 0);
+    if rw_write_take(l, me) {
+        return true;
+    }
     rw_wait(l, || rw_write_take(l, me));
     true
 }
@@ -686,9 +706,9 @@ pub(crate) fn rw_unwrite(l: &Obj, me: Thread) {
         if count == 0 {
             l.owner.store(0, Relaxed);
             l.state.fetch_and(!RW_WRITER, SeqCst);
+            rw_wake(l);
         }
     }
-    rw_wake(l);
 }
 
 /// IsWriteLockHeldByCurrentThread.

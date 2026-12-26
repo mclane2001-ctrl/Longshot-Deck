@@ -142,6 +142,18 @@ replace = [["::vkx::vkCmdDrawIndexed(a->cb, a->a, a->b, a->c, a->d, a->e);", "::
 name = "a stale array pointer instead of the copy in try_fast_arr"
 replace = [["    if (bytes) std::memcpy(static_cast<void*>(h + 1), data, bytes);", "    (void)data;"]]
 
+[[rec_fast_recorder.mutant]]
+name = "fast vkCmdSetStencilOp's fail and pass operations swapped"
+replace = [["::vkx::vkCmdSetStencilOp(a->cb, a->a, static_cast<VkStencilOp>(a->b), static_cast<VkStencilOp>(a->c),", "::vkx::vkCmdSetStencilOp(a->cb, a->a, static_cast<VkStencilOp>(a->c), static_cast<VkStencilOp>(a->b),"]]
+
+[[rec_fast_recorder.mutant]]
+name = "fast vkCmdDrawIndirectCount's stride and count swapped"
+replace = [["::vkx::vkCmdDrawIndirectCount(a->cb, a->buf, a->off, a->cbuf, a->coff, a->a, a->b);", "::vkx::vkCmdDrawIndirectCount(a->cb, a->buf, a->off, a->cbuf, a->coff, a->b, a->a);"]]
+
+[[rec_fast_recorder.mutant]]
+name = "fast vkCmdCopyQueryPoolResults loses its flag"
+replace = [["::vkx::vkCmdCopyQueryPoolResults(a->cb, a->pool, a->first, a->n, a->dst, a->off, a->stride, a->flags);", "::vkx::vkCmdCopyQueryPoolResults(a->cb, a->pool, a->first, a->n, a->dst, a->off, a->stride, 0);"]]
+
 # ---- recorder_own_idle: RX_VK_RECORDER_OWN and RX_VK_RECORDER_IDLE=wait (test_recorder_own_idle)
 [rec_own_work]
 source = "gpu/vk/vk_work.h"
@@ -331,6 +343,14 @@ replace = [["hdr->op = OP_SLOT_BEGIN", "hdr->op = OP_PART"]]
 [[rec_parts_recorder.mutant]]
 name = "a slot's resets and begins counted as a part sent"
 replace = [["hdr->run = &thunk_at<F>, hdr->op = OP_SLOT_BEGIN", "g->parts_sent.fetch_add(1), hdr->run = &thunk_at<F>, hdr->op = OP_SLOT_BEGIN"]]
+
+[[rec_parts_recorder.mutant]]
+name = "an unbounded wait reads the clock on every check"
+replace = [["const auto over = [&] { return queue_escaped() || (until != UINT64_MAX && now_ns() >= until); };", "const auto over = [&] { return queue_escaped() || now_ns() >= until; };"]]
+
+[[rec_parts_recorder.mutant]]
+name = "an unbounded submit wait reads the clock around the wait"
+replace = [["    if (timeout_ns == UINT64_MAX) return g_rec.wait_until(done, B_PART, timeout_ns);\n    const uint64_t t0 = now_ns();\n    const bool ok = g_rec.wait_until(done, B_PART, timeout_ns);\n    const uint64_t spent = now_ns() - t0;\n    timeout_ns = spent < timeout_ns ? timeout_ns - spent : 0;\n    return ok;", "    const uint64_t t0 = now_ns();\n    const bool ok = g_rec.wait_until(done, B_PART, timeout_ns);\n    const uint64_t spent = now_ns() - t0;\n    if (timeout_ns != UINT64_MAX) timeout_ns = spent < timeout_ns ? timeout_ns - spent : 0;\n    return ok;"]]
 
 # ---- threaded_rendering: the Threaded rendering row (test_threaded_rendering)
 [thr_rule]

@@ -766,6 +766,18 @@ fn semaphore_counts_between_zero_and_its_maximum() {
     assert_eq!(table::obj(free, Kind::Sema).state.load(SeqCst), i32::MAX, "no wrap");
 }
 
+/// A timed acquire with no permit spins like an untimed one before counting itself in as a waiter; a try does not.
+#[test]
+fn timed_semaphore_spins_before_it_sleeps() {
+    let s = keys();
+    hos_sync_sema_init(s, 0, 0);
+    let o = table::obj(s, Kind::Sema);
+    assert_eq!(hos_sync_sema_acquire_for(s, 0), 0);
+    assert_eq!(o.spin_misses.load(Relaxed), 0, "a try does not spin");
+    assert_eq!(hos_sync_sema_acquire_for(s, 1_000_000), 0);
+    assert_eq!(o.spin_misses.load(Relaxed), 1, "the timed acquire spun before it slept");
+}
+
 #[test]
 fn semaphore_release_ends_an_acquire_and_a_timed_one() {
     let s = keys();
@@ -841,6 +853,37 @@ fn rwlock_owner_may_read_and_relock_and_others_wait() {
     assert_eq!(table::obj(l, Kind::RwLock).state.load(SeqCst), 0);
     assert_eq!(hos_sync_rw_write(l, 1, 1), 1);
     hos_sync_rw_unwrite(l, 1);
+}
+
+/// A reader and a writer each spin before they count themselves in and sleep.
+#[test]
+fn rwlock_waiters_spin_before_they_sleep() {
+    let l = keys();
+    hos_sync_init(l, Kind::RwLock as u32);
+    let o = table::obj(l, Kind::RwLock);
+    assert_eq!(hos_sync_rw_write(l, 1, 0), 1);
+    let reader = thread::spawn(move || {
+        assert_eq!(hos_sync_rw_read(l, 2, 0), 1);
+        hos_sync_rw_unread(l);
+    });
+    until(|| o.waiters.load(SeqCst) == 1);
+    assert_eq!(o.spin_misses.load(Relaxed), 1, "the reader spun before it slept");
+    hos_sync_rw_unwrite(l, 1);
+    reader.join().unwrap();
+
+    let wl = keys();
+    hos_sync_init(wl, Kind::RwLock as u32);
+    let wo = table::obj(wl, Kind::RwLock);
+    assert_eq!(hos_sync_rw_read(wl, 1, 0), 1);
+    let writer = thread::spawn(move || {
+        assert_eq!(hos_sync_rw_write(wl, 2, 0), 1);
+        hos_sync_rw_unwrite(wl, 2);
+    });
+    until(|| wo.waiters.load(SeqCst) == 1);
+    assert_eq!(wo.spin_misses.load(Relaxed), 1, "the writer spun before it slept");
+    hos_sync_rw_unread(wl);
+    writer.join().unwrap();
+    assert_eq!((wo.owner.load(SeqCst), wo.state.load(SeqCst), wo.waiters.load(SeqCst)), (0, 0, 0));
 }
 
 #[test]

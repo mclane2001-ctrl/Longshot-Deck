@@ -66,6 +66,36 @@ static void emit_all_fast_ops(uint32_t seed, bool do_poison) {
     rec::g_template_bytes = sizeof tpl_bytes;
     vkCmdPushDescriptorSetWithTemplateKHR(cb, H<VkDescriptorUpdateTemplate>(0x5500 + (seed & 7)), lay, 0, tpl_bytes);
     rec::g_template_bytes = 0;
+    vkCmdEndRendering(cb);
+    vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, 0x11 + seed);
+    vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, 0x22 + seed);
+    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_REPLACE,
+                      VK_COMPARE_OP_GREATER);
+    vkCmdSetLineWidth(cb, 1.5f + seed * 0.25f);
+    vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_EQUAL);
+    vkCmdSetPolygonModeEXT(cb, VK_POLYGON_MODE_LINE);
+    vkCmdSetDepthClampEnableEXT(cb, (seed & 1) ? VK_TRUE : VK_FALSE);
+    vkCmdSetAlphaToCoverageEnableEXT(cb, (seed & 2) ? VK_TRUE : VK_FALSE);
+    vkCmdDrawIndirect(cb, H<VkBuffer>(0xB300 + seed), 16 + seed, 5 + seed, 12 + seed);
+    vkCmdDrawIndexedIndirect(cb, H<VkBuffer>(0xB400 + seed), 32 + seed, 6 + seed, 16 + seed);
+    vkCmdDrawIndirectCount(cb, H<VkBuffer>(0xB500 + seed), 48 + seed, H<VkBuffer>(0xB600 + seed), 8 + seed, 7 + seed,
+                           20 + seed);
+    vkCmdDrawIndexedIndirectCount(cb, H<VkBuffer>(0xB700 + seed), 64 + seed, H<VkBuffer>(0xB800 + seed), 9 + seed, 8 + seed,
+                                  24 + seed);
+    vkCmdDrawMeshTasksIndirectEXT(cb, H<VkBuffer>(0xB900 + seed), 80 + seed, 9 + seed, 12 + seed);
+    vkCmdDrawMeshTasksIndirectCountEXT(cb, H<VkBuffer>(0xBA00 + seed), 96 + seed, H<VkBuffer>(0xBB00 + seed), 10 + seed,
+                                       10 + seed, 16 + seed);
+    vkCmdDispatch(cb, 2 + seed, 3 + seed, 4 + seed);
+    vkCmdDispatchIndirect(cb, H<VkBuffer>(0xBC00 + seed), 112 + seed);
+    vkCmdFillBuffer(cb, H<VkBuffer>(0xBD00 + seed), 128 + seed, 256 + seed, 0x12340000u + seed);
+    vkCmdBindIndexBuffer2KHR(cb, H<VkBuffer>(0xBE00 + seed), 256 + seed * 4, 4096 + seed, VK_INDEX_TYPE_UINT16);
+    vkCmdBeginQuery(cb, H<VkQueryPool>(0x900 + seed), 7 + seed, VK_QUERY_CONTROL_PRECISE_BIT);
+    vkCmdEndQuery(cb, H<VkQueryPool>(0x901 + seed), 8 + seed);
+    vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, H<VkQueryPool>(0x902 + seed), 9 + seed);
+    vkCmdResetQueryPool(cb, H<VkQueryPool>(0x903 + seed), 10 + seed, 11 + seed);
+    vkCmdCopyQueryPoolResults(cb, H<VkQueryPool>(0x904 + seed), 12 + seed, 13 + seed, H<VkBuffer>(0xBF00 + seed),
+                              128 + seed, 16, VK_QUERY_RESULT_WAIT_BIT);
+    vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, H<VkBuffer>(0xC000 + seed), 160 + seed, 0x55u + seed);
     if (do_poison) poison(blend, 4), poison(pc, 256), poison(vbs, 16), poison(offs, 16), poison(szs, 16), poison(strs, 16),
                    poison(vps, 16), poison(scs, 16), poison(en, 8), poison(wm, 8), poison(dbuf, 2), poison(dimg, 2),
                    poison(&dtex), poison(dws, 4), poison(tpl_bytes, sizeof tpl_bytes);
