@@ -123,6 +123,7 @@ std::unique_ptr<Program> make(const Program& plain, int bits) {
             if (st.module && (st.module != plain.stages[&st - v->stages.data()].module)) vkDestroyShaderModule(dev.device, st.module, nullptr);
         return nullptr;
     }
+    finalize_writes_memory(*v);
     v->ready.store(true, std::memory_order_release);
     return v;
 }

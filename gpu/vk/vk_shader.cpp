@@ -2373,6 +2373,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
                             logf_at(log_trace, "vk: program %016llx not translated: %s", (unsigned long long)p.key, network_left_out);
                     }
                     st_translate_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+                    finalize_writes_memory(p);
                     p.ready.store(true, std::memory_order_release);
                     return;
                 }
@@ -2549,6 +2550,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
         }
     }
     st_translate_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    finalize_writes_memory(p);
     p.ready.store(true, std::memory_order_release);
 }
 
@@ -2652,6 +2654,7 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
             const auto& buffers = mesh_t->program.info.storage_buffers_descriptors;
             if (std::none_of(buffers.begin(), buffers.end(), [](const auto& d) { return Shader::IsSimTurfStorage(d); })) {
                 p.failed = true;
+                finalize_writes_memory(p);
                 return;
             }
         }
@@ -2812,6 +2815,7 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
         if (st_mesh_not_translated++ < kFailNamed) logf("vk: mesh program %016llx not translated: %s", (unsigned long long)p.key, e.what());
     }
     st_translate_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    finalize_writes_memory(p);
     p.ready.store(true, std::memory_order_release);
 }
 
@@ -2895,6 +2899,7 @@ const Program* mesh_program_locked(const NvnState& s, const uint8_t color_types[
                             job->prim.get(), job->fs.get(), job->ct, actor_turf);
     }, false, &raw->ready, [job]() noexcept {
         job->p->failed = true;
+        finalize_writes_memory(*job->p);
         job->p->ready.store(true, std::memory_order_release);
     });   // (a waiting draw can run the job; failure completes it too)
     return raw;
@@ -3220,6 +3225,7 @@ const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t c
     jobs_push([job] { translate_into(*job->p, job->s, job->vs.get(), job->fs.get(), nullptr, job->ct); }, false,
               &raw->ready, [job]() noexcept {
                   job->p->failed = true;
+                  finalize_writes_memory(*job->p);
                   job->p->ready.store(true, std::memory_order_release);
               });   // (as the mesh one: a waiting draw runs it, not every job queued before it)
     return raw;

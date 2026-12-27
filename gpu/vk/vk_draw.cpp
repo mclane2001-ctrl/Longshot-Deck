@@ -17175,6 +17175,7 @@ static Program* mesh_capture_variant(const Program& plain) {
         logf("vk: upscaler: mesh capture: program %016llx not captured: its layout with set 1 not made", (unsigned long long)plain.key);
         return nullptr;
     }
+    finalize_writes_memory(*v);
     v->ready.store(true, std::memory_order_release);
     logf("vk: upscaler: mesh capture: program %016llx's patched copy made", (unsigned long long)plain.key);
     slot = std::move(v);
@@ -17301,7 +17302,9 @@ static void motion_capture_after(VkCommandBuffer cmd, const Program& p, uint64_t
     }
 }
 
-static bool writes_memory(const Program& p) {
+/// (longshot) The stage predicate writes_memory caches: any stage stores global memory or has a written storage-buffer,
+/// image-buffer or image descriptor. Called once per program by finalize_writes_memory before its ready store.
+static bool compute_writes_memory(const Program& p) {
     for (const Stage& st : p.stages) {
         const auto& info = st.info;
         const auto written = [](const auto& ds) {
@@ -17313,6 +17316,10 @@ static bool writes_memory(const Program& p) {
     }
     return false;
 }
+/// (longshot) Program::writes_memory, set from Stage::info before the program's ready store: no stage scan here.
+static bool writes_memory(const Program& p) { return p.writes_memory; }
+/// (longshot) Finalizes Program::writes_memory from its stages (vk_shader.h). Must be called before ready.store(true, release).
+void finalize_writes_memory(Program& p) { p.writes_memory = compute_writes_memory(p); }
 
 // A mesh fallback's colour draws are left out until their pipelines build (minutes each on an Iris Xe), while the smaller
 // depth-only draws of the same culled list (same indirect arguments) are already built. Depth with no colour lets the sky show

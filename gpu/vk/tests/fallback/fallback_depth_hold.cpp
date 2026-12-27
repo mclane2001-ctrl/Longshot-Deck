@@ -9,7 +9,7 @@ struct Info {
     std::vector<Desc> storage_buffers_descriptors, image_buffer_descriptors, image_descriptors;
 };
 struct Stage { Info info; };
-struct Program { uint32_t mask = 0; std::atomic<int> compute_state{0}; std::vector<Stage> stages; };
+struct Program { uint32_t mask = 0; std::atomic<int> compute_state{0}; std::vector<Stage> stages; bool writes_memory = false; };
 struct NvnState { struct { bool dw = false; } ds; };
 struct Targets { int n = 0; const void* color[1] = {}; const void* depth = nullptr; };
 struct DrawArgs { uint64_t indirect = 0; };
@@ -20,7 +20,8 @@ uint64_t texture_frame_no() { return frame; }
 TEST_CASE("the draw roles and the depth-only draws' hold") {
     using R = FallbackRole;
     int t = 0;
-    Program colour{0xf}, depth{0};
+    Program colour, depth;
+    colour.mask = 0xf;
     NvnState writes{{true}}, tests{{false}};
     Targets both{1, {&t}, &t}, depth_only{0, {}, &t};
     DrawArgs listed{0x1000}, bare{0};
@@ -32,16 +33,24 @@ TEST_CASE("the draw roles and the depth-only draws' hold") {
     Program writer;
     writer.stages.resize(1);
     writer.stages[0].info.stores_global_memory = true;
+    finalize_writes_memory(writer);
     CHECK((writes_memory(writer) && fallback_role_of(writer, writes, both, listed) == R::None));
     writer.stages[0].info = {};
     writer.stages[0].info.storage_buffers_descriptors.push_back({true});
+    finalize_writes_memory(writer);
     CHECK((writes_memory(writer) && fallback_role_of(writer, writes, both, listed) == R::None));
     writer.stages[0].info = {};
     writer.stages[0].info.image_buffer_descriptors.push_back({true});
+    finalize_writes_memory(writer);
     CHECK((writes_memory(writer) && fallback_role_of(writer, writes, both, listed) == R::None));
     writer.stages[0].info = {};
     writer.stages[0].info.image_descriptors.push_back({true});
+    finalize_writes_memory(writer);
     CHECK((writes_memory(writer) && fallback_role_of(writer, writes, both, listed) == R::None));
+    writer.stages[0].info = {};
+    writer.stages[0].info.storage_buffers_descriptors.push_back({false});
+    finalize_writes_memory(writer);
+    CHECK((!writes_memory(writer) && fallback_role_of(writer, writes, both, listed) == R::DepthOnly));
     CHECK(!fallback_list_held(0x1000));
     fallback_list_hold(0x1000, true);
     CHECK((fallback_list_held(0x1000) && !fallback_list_held(0x2000)));

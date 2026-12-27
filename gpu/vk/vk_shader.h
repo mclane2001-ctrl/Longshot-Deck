@@ -131,11 +131,14 @@ struct Program {
     bool rt_gi = false;
     uint8_t rt_refl = 0;   // (the descriptor set of the traced reflection lookup, 0 none; not written to the program cache)
     // (the descriptor set of a mod's coat, vk_coat.h, 0 none; and how far a variant with it has come in since it was first drawn
-    // with, coat_view.h kFades steps. Not written to the program cache; in the padding: sizeof(Program) unchanged)
+    // with, coat_view.h kFades steps. Not written to the program cache)
     uint8_t coat_set = 0, coat_fade = 0;
     bool lit_made() const { return rt_gi || rt_refl || coat_set; }   // (a lit variant, vk_rt_lit.cpp)
     bool mesh_cap = false;   // (longshot, #1449: the mesh capture's patched copy, its set 1 vk_temporal.h's; not cached)
     bool wmma16_software = false;   // (kept network whose WMMA16 fit failed during translation: remembered on save, not serialized)
+    // (longshot) writes_memory(Program): any stage's info stores global memory or has a written storage-buffer, image-buffer
+    // or image descriptor; computed from Stage::info by finalize_writes_memory before ready is published. Not serialized.
+    bool writes_memory = false;
     std::atomic<uint8_t> lit_none{0};   // (the lit variants it cannot have, a bit for each set of them: not asked for again)
     // (its lit variants once made, by rows wanted (vk_rt_lit.cpp; 0: the last one with a mod's coat): a draw finds one without the variants' lock and table)
     std::atomic<Program*> rt_lit[4]{};
@@ -180,6 +183,10 @@ struct Program {
     // notes or the compute notes; its variant is seg_variant's
     SegSig seg;
 };
+
+/// (longshot) Finalizes Program::writes_memory from its stages' Stage::info (compute_writes_memory, vk_draw.cpp).
+/// Call after the stage info is final and before ready.store(true, release) publishes the program.
+void finalize_writes_memory(Program& p);
 
 enum class ProgramKind { Graphics, Compute, Mesh };
 

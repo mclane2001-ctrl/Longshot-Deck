@@ -22,6 +22,7 @@ struct Info {
 struct Stage { Info info; };
 int scans, early_reads, translation_waits, bounded_waits, pipeline_waits, draws, output, st_waits, st_pending_skips;
 bool fast_translation, actor_turf;   // (whether the bounded wait sees translation finish; whether this draw is Longshot turf)
+bool publishing;   // (the finalizing stage scan before ready's release: not a draw read)
 double st_wait_ms;
 void logf(const char*, ...) {}
 // Instrument only fixture iteration: reject inspecting ordinary stages before acquire-ready publication.
@@ -29,6 +30,7 @@ struct Stages {
     std::atomic<bool>* ready;
     std::vector<Stage> values;
     auto begin() const {
+        if (publishing) return values.begin();
         if (!ready->load(std::memory_order_acquire)) ++early_reads;
         ++scans;
         return values.begin();
@@ -41,7 +43,9 @@ struct Program {
     int coat_set = 0;   // (a lit variant's: none here)
     int layout = 1, fallback_topology = 0;
     Stages stages{&ready, {}};
+    bool writes_memory = false;
 };
+void finalize_writes_memory(Program& p);   // (defined by cut/draw_writes_memory.inc below)
 struct PipeEntry {
     std::atomic<bool> ready{false};
     std::atomic<VkPipeline> pipeline{0};
@@ -99,6 +103,9 @@ Stage shader_stage(int kind) {
 void publish() {
     // Put the write in a later stage, not stages[0].
     current->stages.values = {Stage{}, shader_stage(effect)};
+    publishing = true;
+    finalize_writes_memory(*current);
+    publishing = false;
     current->ready.store(true, std::memory_order_release);
 }
 // (SegBind, after the seam: the draw's segmented variant, as seg_sig_of and program_segmented give it; mode 0: no descriptor in
@@ -189,7 +196,11 @@ void fx_check(bool ok, const char* label) { if (!ok) { ++failures; std::printf("
 void scenario(int kind, bool translated, bool pipeline_hot, bool persistent, bool fast = true, bool checked = true) {
     scans = early_reads = translation_waits = bounded_waits = pipeline_waits = draws = output = st_pending_skips = st_waits = admissions = 0;
     Program p; current = &p; effect = kind; fast_translation = fast;
-    if (translated) publish();
+    if (translated) {
+        publish();
+        fx_check(p.writes_memory == (kind != 0), "writes_memory finalized from stage info before publication");
+        fx_check(scans == 0 && early_reads == 0, "finalizing writes_memory scans no draw stages");
+    }
     pipe_entry.ready.store(pipeline_hot, std::memory_order_release);
     pipe_entry.pipeline.store(pipeline_hot ? 1 : 0), pipe_entry.quick.store(0);
     quick_calls = hurries = brief_waits = 0;
@@ -317,4 +328,26 @@ TEST_CASE("the draw readiness decision under each RX_VK_PIPE_SKIP and RX_VK_TRAN
             CHECK(kinds == expected_cases);
             if (!mode && !wait) CHECK(quick == 7);   // (the quick path's cases run here)
         }
+}
+
+TEST_CASE("every production Program ready publication finalizes writes_memory first") {
+    int sites = 0;
+    for (const char* file : {"gpu/vk/vk_shader.cpp", "gpu/vk/vk_progcache.cpp", "gpu/vk/vk_draw.cpp", "gpu/vk/vk_rt_lit.cpp"}) {
+        const std::string src = read_repo_file(file);
+        std::istringstream in(src);
+        std::string line;
+        size_t offset = 0;
+        for (int n = 1; std::getline(in, line); n++) {
+            const size_t at = src.find(line, offset);
+            offset = at + line.size();
+            if (line.find("ready.store(true, std::memory_order_release);") != std::string::npos &&
+                line.find("e->ready") == std::string::npos) {
+                const size_t fn = src.rfind("\n}\n", at), finalized = src.rfind("finalize_writes_memory(", at);
+                const bool ok = finalized != std::string::npos && (fn == std::string::npos || finalized > fn);
+                CHECK_MESSAGE(ok, file, ":", n, ": Program ready.store without finalize_writes_memory in its function: ", line);
+                ++sites;
+            }
+        }
+    }
+    CHECK(sites == 9);   // (5 vk_shader.cpp, 2 vk_progcache.cpp, 1 vk_draw.cpp mesh capture, 1 vk_rt_lit.cpp)
 }

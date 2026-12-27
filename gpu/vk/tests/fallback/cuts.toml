@@ -13,7 +13,7 @@ parts = [
 [fallback_hold]
 source = "gpu/vk/vk_draw.cpp"
 parts = [
-  { between = ["static bool writes_memory(const Program& p) {", "static bool fallback_list_held("] },
+  { between = ["static bool compute_writes_memory(const Program& p) {", "static bool fallback_list_held("] },
   { block = "static bool fallback_list_held(" },
 ]
 

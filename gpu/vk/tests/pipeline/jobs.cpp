@@ -215,7 +215,9 @@ struct Program {
     std::atomic<int> compute_state{0};
     uintptr_t compute_pipeline = 0;
     std::vector<uintptr_t> fallback_compute;
+    bool writes_memory = false;
 };
+void finalize_writes_memory(Program& p) { p.writes_memory = false; }
 struct PipeEntry { uintptr_t pipeline = 0; std::atomic<bool> ready{false}; };
 struct Job { Program* p = nullptr; PipeEntry* e = nullptr; };
 }  // namespace recover

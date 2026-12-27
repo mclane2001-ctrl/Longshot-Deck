@@ -7,7 +7,7 @@ block = "struct DepthDummyFamily "
 
 [draw_writes_memory]
 source = "gpu/vk/vk_draw.cpp"
-between = ["static bool writes_memory(const Program& p) {", "enum class FallbackRole"]
+between = ["static bool compute_writes_memory(const Program& p) {", "enum class FallbackRole"]
 
 [draw_readiness]
 source = "gpu/vk/vk_draw.cpp"
