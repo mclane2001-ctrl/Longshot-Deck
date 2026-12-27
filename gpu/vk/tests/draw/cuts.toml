@@ -390,13 +390,41 @@ replace = [
 [[pb_barriers.mutant]]
 name = "the game's barrier: its disallowed bits ignored"
 replace = [
-  ["if (!on || !(bits & kFrag) || (bits & ~kAllowed)) return false;", "if (!on || !(bits & kFrag) || (bits & ~kAllowed & 0)) return false;"],
+  ["if (!on || !(bits & kFrag) || (bits & ~kFrag)) return false;", "if (!on || !(bits & kFrag) || (bits & ~kFrag & 0)) return false;"],
 ]
 
 [[pb_barriers.mutant]]
 name = "the game's barrier: no ordering bit needed"
 replace = [
-  ["if (!on || !(bits & kFrag) || (bits & ~kAllowed)) return false;", "if (!on || (bits & ~kAllowed)) return false;"],
+  ["if (!on || !(bits & kFrag) || (bits & ~kFrag)) return false;", "if (!on || (bits & ~kFrag)) return false;"],
+]
+
+[[pb_barriers.mutant]]
+name = "the game's barrier: INVALIDATE_TEXTURE allowed"
+replace = [
+  ["constexpr int32_t kFrag = 0x2 | 0x4;", "constexpr int32_t kFrag = 0x2 | 0x4, kAllowed = kFrag | 0x10;"],
+  ["if (!on || !(bits & kFrag) || (bits & ~kFrag)) return false;", "if (!on || !(bits & kFrag) || (bits & ~kAllowed)) return false;"],
+]
+
+[[pb_barriers.mutant]]
+name = "the game's barrier: INVALIDATE_SHADER allowed"
+replace = [
+  ["constexpr int32_t kFrag = 0x2 | 0x4;", "constexpr int32_t kFrag = 0x2 | 0x4, kAllowed = kFrag | 0x20;"],
+  ["if (!on || !(bits & kFrag) || (bits & ~kFrag)) return false;", "if (!on || !(bits & kFrag) || (bits & ~kAllowed)) return false;"],
+]
+
+[[pb_barriers.mutant]]
+name = "the game's barrier: INVALIDATE_TEXTURE_DESCRIPTOR allowed"
+replace = [
+  ["constexpr int32_t kFrag = 0x2 | 0x4;", "constexpr int32_t kFrag = 0x2 | 0x4, kAllowed = kFrag | 0x40;"],
+  ["if (!on || !(bits & kFrag) || (bits & ~kFrag)) return false;", "if (!on || !(bits & kFrag) || (bits & ~kAllowed)) return false;"],
+]
+
+[[pb_barriers.mutant]]
+name = "the game's barrier: INVALIDATE_ZCULL allowed"
+replace = [
+  ["constexpr int32_t kFrag = 0x2 | 0x4;", "constexpr int32_t kFrag = 0x2 | 0x4, kAllowed = kFrag | 0x80;"],
+  ["if (!on || !(bits & kFrag) || (bits & ~kFrag)) return false;", "if (!on || !(bits & kFrag) || (bits & ~kAllowed)) return false;"],
 ]
 
 [[pb_barriers.mutant]]

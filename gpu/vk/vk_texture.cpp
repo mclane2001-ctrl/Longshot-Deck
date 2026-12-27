@@ -5362,19 +5362,19 @@ thread_local VkCommandBuffer last_frag_cmd = VK_NULL_HANDLE;   // (game_fragment
 thread_local uint64_t last_frag_epoch = 0;
 void pass_start_barrier(VkCommandBuffer cmd);
 // (longshot, RX_VK_GAME_BARRIER_FRAG=0: off) The game's nvnCommandBufferBarrier with fragment ordering only (ORDER_FRAGMENTS or
-// ORDER_FRAGMENTS_TILED, and texture, descriptor or ZCULL invalidates: no ORDER_PRIMITIVES, ORDER_INDIRECT_DATA or
-// INVALIDATE_SHADER) asks that later fragments wait for earlier ones, not later geometry: on the pass-start barrier's rule
-// (above), every earlier write is made visible to the fragment-side stages and to transfers, and the next pass's vertex, task
-// and mesh stages overlap the pass before. Full where anything but draw passes came since the last full barrier on cmd, as
-// there; a dispatch after it still waits for everything (vk_draw.cpp: work_since_barrier). True when it was relaxed. Market,
-// RTX 3090: ~70 of the ~145 game barriers a frame; +2.1 % fps at 4K, +0.9 % at 720p, 1 % lows +2.3 %.
+// ORDER_FRAGMENTS_TILED and no other bit: no ORDER_PRIMITIVES, ORDER_INDIRECT_DATA or invalidate) asks that later fragments
+// wait for earlier ones, not later geometry: on the pass-start barrier's rule (above), every earlier write is made visible to
+// the fragment-side stages and to transfers, and the next pass's vertex, task and mesh stages overlap the pass before. Full
+// where anything but draw passes came since the last full barrier on cmd, as there; a dispatch after it still waits for
+// everything (vk_draw.cpp: work_since_barrier). True when it was relaxed. Market, RTX 3090: ~70 of the ~145 game barriers a
+// frame; +2.1 % fps at 4K, +0.9 % at 720p, 1 % lows +2.3 %.
 bool game_fragment_barrier(VkCommandBuffer cmd, int32_t bits) {
     static const bool on = [] {   // (on unless RX_VK_GAME_BARRIER_FRAG=0)
         const char* e = getenv("RX_VK_GAME_BARRIER_FRAG");
         return !e || atoi(e) != 0;
     }();
-    constexpr int32_t kFrag = 0x2 | 0x4, kAllowed = kFrag | 0x10 | 0x40 | 0x80;
-    if (!on || !(bits & kFrag) || (bits & ~kAllowed)) return false;
+    constexpr int32_t kFrag = 0x2 | 0x4;
+    if (!on || !(bits & kFrag) || (bits & ~kFrag)) return false;
     // (the pass-start barrier's rule, below: full after other work, on another command buffer, or with nothing since)
     if (cmd != last_barrier_cmd || other_work_since_barrier || work_epoch == last_barrier_epoch) return false;
     if (cmd == last_frag_cmd && work_epoch == last_frag_epoch) return true;   // (nothing recorded since the last one)

@@ -1,5 +1,7 @@
-// A draw pass's start barrier and the game's fragment-only barriers (vk_texture.cpp, cut, with vk_work.h's counts): full
-// after other work or on another command buffer, else fragment-side; RX_VK_PASS_BARRIER=full, RX_VK_GAME_BARRIER_FRAG=0.
+// A draw pass's start barrier and the game's fragment-side barriers (vk_texture.cpp, cut, with vk_work.h's counts): full
+// after other work, on another command buffer, without ORDER_FRAGMENTS/TILED alone (any other bit, invalidates included),
+// with ORDER_PRIMITIVES/ORDER_INDIRECT_DATA or with unknown bits; else fragment-side; RX_VK_PASS_BARRIER=full,
+// RX_VK_GAME_BARRIER_FRAG=0.
 // And a dispatch's: full, but after nothing except dispatches of the game's since the last full one (RX_VK_DISPATCH_WAIT).
 // And the sources: every vkCmd* is counted by vk_work.h or known to need no count, every library recording as other work.
 #define VK_NO_PROTOTYPES
@@ -35,11 +37,9 @@ int fails;
 }
 namespace vkx {   // (the driver: each barrier's kind recorded, its shape checked)
 using namespace mkwvk;
-constexpr VkPipelineStageFlags2 kGeometry = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
-    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
 constexpr VkPipelineStageFlags2 kFragments = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+constexpr VkPipelineStageFlags2 kFragSide = kFragments | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 void vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* d) {
     if (d->memoryBarrierCount != 1 || d->bufferMemoryBarrierCount || d->imageMemoryBarrierCount) { fails++; return; }
     const VkMemoryBarrier2& b = d->pMemoryBarriers[0];
@@ -47,7 +47,7 @@ void vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* d) {
     const VkAccessFlags2 rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     if (b.srcStageMask != VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT || !(b.srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) || (b.dstAccessMask & rw) != rw)
         std::printf("FAIL: a barrier does not wait for every stage's writes, or for reads and writes after it\n"), fails++;
-    if (!full && ((b.dstStageMask & kFragments) != kFragments || (b.dstStageMask & kGeometry)))
+    if (!full && ((b.dstStageMask & kFragments) != kFragments || (b.dstStageMask & ~kFragSide)))
         std::printf("FAIL: a fragment-side barrier holds back %#llx\n", (unsigned long long)b.dstStageMask), fails++;
     if (std::this_thread::get_id() == main_thread) recorded.push_back({cmd, full});
 }
@@ -132,23 +132,62 @@ static int run_case(const std::string& mode) {   // ("default", "full": RX_VK_PA
             std::printf("FAIL: the game's barrier %#x, %s: '%c', expected '%c'\n", (unsigned)bits, what, last(before), rec), fails++;
     };
     expect(A, false, f, "a pass before the game's barriers");
-    game(A, 0x12, true, 'f', "ORDER_FRAGMENTS and INVALIDATE_TEXTURE after draw passes");
+    game(A, 0x2, true, 'f', "ORDER_FRAGMENTS alone after draw passes");
     expect(A, false, always_full && !no_frag ? F : '-', "the pass right after it");
     expect(A, false, f, "the pass after that");
-    game(A, 0x12, true, 'f', "again after a pass");
-    game(A, 0x12, true, '-', "repeated, nothing between");
-    expect(A, false, always_full ? F : '-', "a pass after the repeated one");
-    game(A, 0x92, true, 'f', "ORDER_FRAGMENTS with INVALIDATE_ZCULL");
+    game(A, 0x4, true, 'f', "ORDER_FRAGMENTS_TILED alone after a pass");
     expect(A, false, always_full ? F : '-', "a pass after it");
-    for (int32_t bits : {0x11, 0x13, 0x28, 0x22, 0x10}) {   // (ORDER_PRIMITIVES, with ORDER_FRAGMENTS, INDIRECT_DATA, SHADER, none)
-        game(A, bits, false, 'F', "full");
-        expect(A, false, '-', "a pass after the full one");
+    expect(A, false, f, "the pass after that");
+    game(A, 0x6, true, 'f', "both fragment-ordering bits alone after a pass");
+    game(A, 0x6, true, '-', "repeated, nothing between");
+    expect(A, false, always_full ? F : '-', "a pass after the repeated one");
+    game(A, 0x12, false, 'F', "ORDER_FRAGMENTS with INVALIDATE_TEXTURE");
+    expect(A, false, '-', "a pass after it");
+    game(A, 0x92, false, 'F', "ORDER_FRAGMENTS with INVALIDATE_ZCULL");
+    expect(A, false, '-', "a pass after it");
+    game(A, 0x22, false, 'F', "ORDER_FRAGMENTS with INVALIDATE_SHADER");
+    expect(A, false, '-', "a pass after it");
+    // (all 15 invalidation-only masks: every nonempty combination of texture, shader, texture descriptor and ZCULL)
+    int invalidation_only = 0;
+    for (int32_t subset = 1; subset <= 0xf; subset++) {
+        const int32_t bits = (subset & 1 ? 0x10 : 0) | (subset & 2 ? 0x20 : 0) | (subset & 4 ? 0x40 : 0) |
+                             (subset & 8 ? 0x80 : 0);
+        vkCmdDraw(A, 3, 1, 0, 0);
+        game(A, bits, false, 'F', "invalidation-only mask");
+        invalidation_only++;
+    }
+    // (all 45 masks with ORDER_FRAGMENTS/TILED and a nonempty combination of texture, shader, descriptor and ZCULL)
+    int fragment_invalidates = 0;
+    for (int32_t subset = 1; subset <= 0xf; subset++) {
+        const int32_t invalidates = (subset & 1 ? 0x10 : 0) | (subset & 2 ? 0x20 : 0) | (subset & 4 ? 0x40 : 0) |
+                                    (subset & 8 ? 0x80 : 0);
+        for (int32_t frag : {0x2, 0x4, 0x6}) {
+            vkCmdDraw(A, 3, 1, 0, 0);
+            game(A, frag | invalidates, false, 'F', "fragment ordering with an invalidate bit");
+            fragment_invalidates++;
+        }
+    }
+    if (invalidation_only != 15 || fragment_invalidates != 45)
+        std::printf("FAIL: the full-barrier masks not all checked (%d invalidation-only, %d with fragment ordering)\n",
+                    invalidation_only, fragment_invalidates), fails++;
+    // (every 8-bit flag combination: fragment-side iff it has ORDER_FRAGMENTS/TILED alone; zero, other ordering bits and
+    // every invalidate bit stay full)
+    for (int32_t bits = 0; bits <= 0xff; bits++) {
+        vkCmdDraw(A, 3, 1, 0, 0);   // (draw work between barriers, so none is left out as a repeat)
+        const bool relaxed = (bits & 0x6) != 0 && (bits & ~0x6) == 0;
+        game(A, bits, relaxed, relaxed ? 'f' : 'F', "every 8-bit flag combination");
+    }
+    // (zero, ORDER_PRIMITIVES/ORDER_INDIRECT_DATA, mixed ordering bits and unknown/high bits stay full)
+    for (int32_t bits : {0, 0x1, 0x8, 0x3, 0x5, 0x9, 0x11, 0x13, 0x28, 0x100, 0x112, 0x1000,
+                         (int32_t)0x80000012u, 0x7fffffff, -1}) {
+        vkCmdDraw(A, 3, 1, 0, 0);
+        game(A, bits, false, 'F', "zero, all-work ordering bits, or unknown bits");
     }
     vkCmdDispatch(A, 1, 1, 1);
-    game(A, 0x12, false, 'F', "after a dispatch");
+    game(A, 0x2, false, 'F', "after a dispatch");
     expect(A, false, '-', "a pass after the full one");
     expect(B, false, F, "a pass on another command buffer");
-    game(A, 0x12, false, 'F', "back on the first");
+    game(A, 0x2, false, 'F', "back on the first");
     // (the game's dispatches: vk_draw.cpp dispatch())
     const auto dispatch = [&](VkCommandBuffer cmd, char want, const char* what) {
         const size_t before = recorded.size();
@@ -160,7 +199,7 @@ static int run_case(const std::string& mode) {   // ("default", "full": RX_VK_PA
     dispatch(A, '-', "right after a full barrier");
     dispatch(A, '-', "after a dispatch");
     dispatch(A, '-', "after two");
-    game(A, 0x28, false, 'F', "between dispatches: recorded");
+    game(A, 0x2, false, 'F', "between dispatches: recorded");
     dispatch(A, '-', "after the game's barrier");
     expect(A, false, F, "a pass after dispatches");
     dispatch(A, 'F', "after a pass");
