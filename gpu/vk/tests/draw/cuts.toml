@@ -287,6 +287,14 @@ parts = [
   { block = "uint32_t mesh_args_take(uint32_t n)" },
 ]
 
+[mesh_first_push]
+source = "gpu/vk/vk_draw.cpp"
+parts = [
+  { block = "bool mesh_first_push_used(const Program& p) {" },
+  { block = "void mesh_first_push_direct(VkCommandBuffer cmd, const Program& p, CmdBound& cb, uint32_t first_task) {" },
+  { block = "void mesh_first_push_indirect(VkCommandBuffer cmd, const Program& p, CmdBound& cb, VkBuffer args_buffer, uint64_t args_offset) {" },
+]
+
 [history_guard]
 source = "gpu/vk/vk_draw.cpp"
 between = [

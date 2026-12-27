@@ -130,7 +130,10 @@ static void vkCmdPushConstants(VkCommandBuffer, VkPipelineLayout layout, VkShade
 static void checkpoint(VkCommandBuffer, const Program&, char) {}
 static void frame_overlap_op(bool) {}
 static uint64_t memory_guest_pages() { return 0x1122334455667788ull; }
-static bool mesh_args_ready() { return false; }
+static bool g_mesh_args_ready = false, g_mesh_first_used = false;
+static int g_mesh_args_ready_calls = 0;
+static bool mesh_first_push_used(const Program&) { return g_mesh_first_used; }
+static bool mesh_args_ready() { g_mesh_args_ready_calls++; return g_mesh_args_ready; }
 static uint64_t mesh_args_address = 0;
 static thread_local uint64_t fallback_payload_address = 0, fallback_records_address = 0, fallback_indirect_input = 0;
 static thread_local uint32_t fallback_draw_id = 0;   // (MeshCountDraws: a single draw)
@@ -285,6 +288,62 @@ TEST_CASE("push constants pushed again only when layout, stages or data change; 
     EXPECT(g_push_calls == 8);
     push_constants(cmd, p2, &at1);
     EXPECT(g_push_calls == 9);
+}
+
+TEST_CASE("push_constants sets mesh_first only when the task shader reads it and keeps the other fields") {
+    g_cmd_fast = true;
+    g_cb.reset();
+    g_push_calls = 0;
+    g_mesh_args_ready_calls = 0;
+    g_mesh_args_ready = true;
+    g_mesh_first_used = false;
+    mesh_args_address = 0x7000;
+    Program p;
+    p.layout = H<VkPipelineLayout>(0x300);
+    p.push_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    p.uses_push = true;
+    p.uses_render_area = true;
+    Targets at{};
+    at.width = 1600, at.height = 900;
+    VkCommandBuffer cmd = H<VkCommandBuffer>(0x2);
+    push_constants(cmd, p, &at);
+    REQUIRE(g_push_calls == 1);
+    uint64_t firsts = 0, pages = 0;
+    float ra[4]{};
+    std::memcpy(&firsts, g_last_push_data.data() + Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 8);
+    std::memcpy(&pages, g_last_push_data.data() + Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET, 8);
+    std::memcpy(ra, g_last_push_data.data() + Shader::Backend::SPIRV::RENDERAREA_LAYOUT_OFFSET, sizeof ra);
+    EXPECT(firsts == 0);
+    EXPECT(pages == 0x1122334455667788ull);
+    EXPECT(ra[0] == 1600.0f && ra[1] == 900.0f);
+    EXPECT(g_mesh_args_ready_calls == 0);
+
+    g_mesh_first_used = true;
+    p.layout = H<VkPipelineLayout>(0x301);
+    push_constants(cmd, p, &at);
+    REQUIRE(g_push_calls == 2);
+    std::memcpy(&firsts, g_last_push_data.data() + Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 8);
+    std::memcpy(&pages, g_last_push_data.data() + Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET, 8);
+    std::memcpy(ra, g_last_push_data.data() + Shader::Backend::SPIRV::RENDERAREA_LAYOUT_OFFSET, sizeof ra);
+    EXPECT(firsts == mesh_args_address + 12);
+    EXPECT(pages == 0x1122334455667788ull);
+    EXPECT(ra[0] == 1600.0f && ra[1] == 900.0f);
+    EXPECT(g_mesh_args_ready_calls == 1);
+
+    g_mesh_args_ready_calls = 0;
+    g_mesh_first_used = false;
+    Program ft = p;
+    ft.fallback_task = true;
+    ft.layout = H<VkPipelineLayout>(0x302);
+    push_constants(cmd, ft, &at, 0x12345678u);
+    REQUIRE(g_push_calls == 3);
+    uint32_t fallback_first = 0;
+    std::memcpy(&fallback_first, g_last_push_data.data() + Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 4);
+    EXPECT(fallback_first == 0x12345678u);
+    EXPECT(g_mesh_args_ready_calls == 0);
+    g_mesh_args_ready = false;
+    g_mesh_first_used = false;
+    mesh_args_address = 0;
 }
 
 TEST_CASE("a pass kept by its targets' serial; draw_hazards' empty-sample exit still ends a pass an earlier draw sampled") {

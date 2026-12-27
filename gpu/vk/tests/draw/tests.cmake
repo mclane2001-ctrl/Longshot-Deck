@@ -20,6 +20,7 @@ ls_test(sun_jitter_bias SOURCES sun_jitter_bias.cpp NO_DOCTEST CUTS sun_fns tie_
 ls_test(render_skip SOURCES render_skip.cpp)
 ls_test(mask_history_retire SOURCES mask_history_retire.cpp CUTS mask_retire)
 ls_test(mesh_args_cleanup SOURCES mesh_args_cleanup.cpp NO_DOCTEST CUTS mesh_args FLAGS -O0 WARN)
+ls_test(mesh_first_push SOURCES mesh_first_push.cpp NO_DOCTEST CUTS mesh_first_push FLAGS -Wno-missing-field-initializers WARN)
 ls_test(history_guard SOURCES history_guard.cpp CUTS history_guard FLAGS -Wall -Wextra)
 # (batch 15-16: the pass start's and the game's barriers, vk_work.h's counts; the pass hazard; the last picks' textures)
 ls_test(pass_barrier SOURCES pass_barrier.cpp NO_DOCTEST CUTS pb_work pb_macros pb_barriers NEEDS vulkan_headers

@@ -1396,6 +1396,20 @@ size_t build_desc_template_entries(const std::vector<VkDescriptorSetLayoutBindin
     return offset;
 }
 
+/// (longshot, RX_VK_MESH_FIRST) Whether a native task shader reads mesh_first from its push constants. Mesh-only programs,
+/// graphics programs and the compute fallback's stages read none. The emitter's profile always has unified descriptors and
+/// int64, so a native task stage reads it exactly when the switch is on. The switch is read once, like the renderer's
+/// other switches: getenv walks the environment.
+bool mesh_first_push_used(const Program& p) {
+    if (p.fallback || !p.mesh) return false;
+    bool task = false;
+    for (const Stage& st : p.stages)
+        if (st.vk_stage == VK_SHADER_STAGE_TASK_BIT_EXT) { task = true; break; }
+    if (!task) return false;
+    static const bool on = env_on("RX_VK_MESH_FIRST");
+    return on;
+}
+
 void ensure_layout(Program& p) {
     if (p.layout) return;
     static std::mutex layout_mu;
@@ -1503,7 +1517,7 @@ void ensure_layout(Program& p) {
     for (const Stage& st : p.stages) p.uses_push |= st.info.uses_rescaling_uniform;
     // (the page table: compute, and (EvilOOT) the graphics stages, which follow global memory as the fallback)
     for (const Stage& st : p.stages) p.uses_push |= st.info.uses_global_memory;
-    for (const Stage& st : p.stages) p.uses_push |= (st.vk_stage & VK_SHADER_STAGE_TASK_BIT_EXT) != 0;   // (its first workgroup)
+    if (mesh_first_push_used(p)) p.uses_push = true;   // (a native task shader reads mesh_first: RX_VK_MESH_FIRST)
     if (p.fallback) p.uses_push = true;   // (its records' and payloads' addresses)
     if (p.presence_words) p.uses_push = true;   // (SegBind: TexelDesc's push_constants writes them each draw)
     // (DrawBase: a stage that reads the draw index reads its base, spirv_emit_context.cpp wants_draw_base; not a fallback's
@@ -9714,7 +9728,7 @@ void push_constants(VkCommandBuffer cmd, const Program& p, const Targets* at, ui
     }
     if (p.fallback_task) {
         std::memcpy(data + Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, &fallback_first, sizeof fallback_first);
-    } else if (at && mesh_args_ready()) {   // (a task program's firsts: entry 0's 0 until its draw says otherwise, never address 0)
+    } else if (at && mesh_first_push_used(p) && mesh_args_ready()) {   // (a native task program's firsts: entry 0's 0 until its draw says otherwise, never address 0)
         const uint64_t firsts = mesh_args_address + 12;
         std::memcpy(data + Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, &firsts, 8);
     }
@@ -14417,6 +14431,29 @@ uint32_t mesh_args_take(uint32_t n) {   // (n entries of the ring, never entry 0
     n = std::clamp<uint32_t>(n, 1, kMeshArgs / 2);
     const uint32_t at = next.fetch_add(n) % (kMeshArgs / 2);
     return at + 1;
+}
+/// (longshot, RX_VK_MESH_FIRST) A native direct mesh draw's mesh-first push: when the task shader reads mesh_first, takes a
+/// ring entry for a nonzero first_task (entry 0's 0 otherwise) and pushes its address, then invalidates the push cache.
+/// Without a reader it does nothing and leaves the push cache valid.
+void mesh_first_push_direct(VkCommandBuffer cmd, const Program& p, CmdBound& cb, uint32_t first_task) {
+    if (!mesh_first_push_used(p) || !mesh_args_ready()) return;
+    uint32_t at = 0;
+    if (first_task) {
+        at = mesh_args_take(1);
+        mesh_args_words[at * 4 + 3] = first_task;
+    }
+    const uint64_t firsts = mesh_args_address + (uint64_t)at * 16 + 12;
+    vkCmdPushConstants(cmd, p.layout, p.push_stages, Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 8, &firsts);
+    cb.push_valid = false;
+}
+/// (longshot, RX_VK_MESH_FIRST) A native indirect mesh draw's mesh-first push when its arguments are in the mesh_args ring:
+/// the address of its entries' firsts (the task adds DrawIndex). Without a reader, or with arguments elsewhere, it does
+/// nothing and leaves the push cache valid.
+void mesh_first_push_indirect(VkCommandBuffer cmd, const Program& p, CmdBound& cb, VkBuffer args_buffer, uint64_t args_offset) {
+    if (!mesh_first_push_used(p) || args_buffer != mesh_args_buffer || !mesh_args_buffer) return;
+    const uint64_t firsts = mesh_args_address + args_offset + 12;
+    vkCmdPushConstants(cmd, p.layout, p.push_stages, Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 8, &firsts);
+    cb.push_valid = false;
 }
 
 // ---- (longshot, MeshCountDraws: reports/2026-11-14-mesh-gap.md section 2) The mesh draws, counted for the frame statistics
@@ -19382,11 +19419,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                 if (!mesh_args) SKIP_HERE();
             }
             const uint32_t step = mesh_args.buffer == mesh_args_buffer && mesh_args_buffer ? 16u : (uint32_t)std::max(d.stride, 12);
-            if (mesh_args.buffer == mesh_args_buffer && mesh_args_buffer) {   // (the task programs' firsts: this draw's entries)
-                const uint64_t firsts = mesh_args_address + mesh_args.offset + 12;
-                vkCmdPushConstants(cmd, p.layout, p.push_stages, Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 8, &firsts);
-                cb.push_valid = false;
-            }
+            mesh_first_push_indirect(cmd, p, cb, mesh_args.buffer, mesh_args.offset);
             occ.issue();
             if (cnt && vkCmdDrawMeshTasksIndirectCountEXT)
                 vkCmdDrawMeshTasksIndirectCountEXT(cmd, mesh_args.buffer, mesh_args.offset, cnt.buffer, cnt.offset, d.max, step);
@@ -19401,16 +19434,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                         vkCmdDrawMeshTasksIndirectEXT(c, mesh_args.buffer, mesh_args.offset, (uint32_t)std::max(d.max, 1), step);
                 });
         } else {
-            if (mesh_args_ready()) {   // (a direct draw's first: in an entry of its own, or entry 0's 0)
-                uint32_t at = 0;
-                if (d.first_task) {
-                    at = mesh_args_take(1);
-                    mesh_args_words[at * 4 + 3] = (uint32_t)d.first_task;
-                }
-                const uint64_t firsts = mesh_args_address + (uint64_t)at * 16 + 12;
-                vkCmdPushConstants(cmd, p.layout, p.push_stages, Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 8, &firsts);
-                cb.push_valid = false;
-            }
+            mesh_first_push_direct(cmd, p, cb, d.first_task);
             occ.issue();
             vkCmdDrawMeshTasksEXT(cmd, (uint32_t)std::max(d.groups[0], 0), (uint32_t)std::max(d.groups[1], 1),
                                   (uint32_t)std::max(d.groups[2], 1));
