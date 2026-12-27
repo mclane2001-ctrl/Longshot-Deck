@@ -523,9 +523,109 @@ source = "gpu/vk/vk_replay.cpp"
 parts = [{between = ["constexpr uint64_t kOccPool", "bool occ_can_list() {"]},
          {between = ["void occ_reset(uint64_t first, uint64_t n) {", "/// The next recording slot, begun"]}]
 
+[[occ_ring.mutant]]
+name = "stage1: an addr 0 report is still read"
+replace = [["        if (!o.addr) {\n            d = true;", "        if (!o.addr) {\n            d = false;"]]
+
+[[occ_ring.mutant]]
+name = "stage1: a superseded slot sequence is still read"
+replace = [["            if (e.addr != o.addr || e.seq != o.seq) {", "            if (e.addr != o.addr) {"]]
+
+[[occ_ring.mutant]]
+name = "stage1: a moved timestamp is still read"
+replace = [["                d = ts != o.ts;", "                d = false;"]]
+
+[[occ_ring.mutant]]
+name = "stage1: the final write check ignores a moved slot address"
+replace = [["                if (e.addr != o.addr) live = false;", ""]]
+
+[[occ_ring.mutant]]
+name = "stage1: the final write check ignores a moved slot sequence"
+replace = [["                if (e.seq != o.seq) live = false;", ""]]
+
+[[occ_ring.mutant]]
+name = "stage1: the final write check ignores a moved timestamp"
+replace = [["                    if (ts != o.ts) live = false;", ""]]
+
+[[occ_ring.mutant]]
+name = "stage3: a new pending report does not lower the cached tail"
+replace = [["    if (occ_tail_valid) occ_tail_cached = std::min(occ_tail_cached, o.first), occ_tail_snapshot();", "    if (occ_tail_valid) occ_tail_snapshot();"]]
+
+[[occ_ring.mutant]]
+name = "stage3: the cached tail takes the newest report's first"
+replace = [["occ_tail_cached = std::min(occ_tail_cached, o.first)", "occ_tail_cached = o.first"]]
+
+[[occ_ring.mutant]]
+name = "stage3: popping the oldest pending report leaves a stale cache"
+replace = [["void occ_pending_pop() {\n    const uint64_t first = occ_pending.front().first;\n    occ_pending.pop_front();\n    if (!occ_tail_valid) return;\n    if (first == occ_tail_cached) occ_tail_valid = false;", "void occ_pending_pop() {\n    const uint64_t first = occ_pending.front().first;\n    occ_pending.pop_front();\n    if (!occ_tail_valid) return;\n    if (first == occ_tail_cached) occ_tail_snapshot();"]]
+
+[[occ_ring.mutant]]
+name = "stage3: popping the oldest freeing entry leaves a stale cache"
+replace = [["void occ_freeing_pop() {\n    const uint64_t first = occ_freeing.front().first;\n    occ_freeing.pop_front();\n    if (!occ_tail_valid) return;\n    if (first == occ_tail_cached) occ_tail_valid = false;", "void occ_freeing_pop() {\n    const uint64_t first = occ_freeing.front().first;\n    occ_freeing.pop_front();\n    if (!occ_tail_valid) return;\n    if (first == occ_tail_cached) occ_tail_snapshot();"]]
+
+[[occ_ring.mutant]]
+name = "stage3: a direct queue change is not detected"
+replace = [["    if (!occ_tail_valid || occ_pending.size() != occ_tail_pending_n || occ_freeing.size() != occ_tail_freeing_n) return false;", "    if (!occ_tail_valid) return false;"]]
+
+[[occ_ring.mutant]]
+name = "stage3: freeing entries are skipped in the tail scan"
+replace = [["        for (const OccFree& f : occ_freeing) t = std::min(t, f.first);", "        (void)0;"]]
+
+[[occ_ring.mutant]]
+name = "stage4: the poll count is kept with logging off"
+replace = [["    if (log_on) occ_st.polls++;", "    occ_st.polls++;"]]
+
+[[occ_ring.mutant]]
+name = "stage4: the fallback count is kept with logging off"
+replace = [["                if (log_on) occ_st.fell_back += o.n;", "                occ_st.fell_back += o.n;"]]
+
+[[occ_ring.mutant]]
+name = "stage4: a report still on the GPU does not stop the batch"
+replace = [["            if (!all && !(o.value && done >= o.value)) break;   // (still on the GPU: it and those after it wait)", "            if (!all && !(o.value && done >= o.value)) {}"]]
+
+[[occ_ring.mutant]]
+name = "stage4: the host fallback does not read the pool"
+replace = [["                pool_read(from, to);\n                if (log_on) occ_st.fell_back += o.n;\n                all = true, sum = 0;", "                if (log_on) occ_st.fell_back += o.n;\n                all = true, sum = 0;"]]
+
+[[occ_ring.mutant]]
+name = "stage5: draw count is not kept for the diagnostic"
+replace = [["    if (log_on) occ_st.draws++;", "    (void)log_on;"]]
+
+[[occ_ring.mutant]]
+name = "stage6: the report count is not kept for the diagnostic"
+replace = [["    if (run.samples && occ_log_on()) occ_st.reports++;", "    if (run.samples) {}"]]
+
+[[occ_ring.mutant]]
+name = "stage6: colour-doomed runs are not counted"
+replace = [["            else occ_st.doom_color++;", "            else {}"]]
+
+[[occ_ring.mutant]]
+name = "stage6: 256-draw-doomed runs are not counted"
+replace = [["            if (over_run) occ_st.doom_run++;", "            if (over_run) {}"]]
+
+[[occ_ring.mutant]]
+name = "stage6: ring-limit-doomed runs are not counted"
+replace = [["            else if (over_limit) occ_st.doom_limit++;", "            else if (over_limit) {}"]]
+
 [occ_guard]
 source = "gpu/vk/vk_draw.cpp"
 parts = [{between = ["enum OccNotBegun", "void StatsQuery::copy_args(VkCommandBuffer cmd"]}, {block = "void occ_draw_counts(uint64_t out[3]) {"}]
+
+[[occ_guard.mutant]]
+name = "stage2: a draw that never begins leaves the run open"
+replace = [["        s.occ_overflow = true;\n        NvnState* origin = d.occ_origin;", "        NvnState* origin = d.occ_origin;"]]
+
+[[occ_guard.mutant]]
+name = "stage2: a nested run is not marked unknown"
+replace = [["        if (origin && origin != &s && origin->occ_on && d.occ_number >= origin->occ_first && d.occ_number < origin->occ_next)\n            origin->occ_overflow = true;", "        (void)origin;"]]
+
+[[occ_guard.mutant]]
+name = "stage2: a deferred batch query dooms the run on return"
+replace = [["        if (!d.occ_pool || d.occ_issued || d.occ_deferred) return;", "        if (!d.occ_pool || d.occ_issued) return;"]]
+
+[[occ_guard.mutant]]
+name = "stage2: a successful draw is treated as failed"
+replace = [["        if (!d.occ_pool || d.occ_issued || d.occ_deferred) return;", "        if (!d.occ_pool || d.occ_deferred) return;"]]
 
 [occ_batch]
 source = "gpu/vk/vk_draw.cpp"

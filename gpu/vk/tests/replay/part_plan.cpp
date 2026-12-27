@@ -44,12 +44,20 @@ static bool draw_pass_open() { return pass_open_now; }
 static bool part_ends_before_draw() { return before_draw; }
 typedef struct VkQueryPool_T* VkQueryPool;
 #define VK_NULL_HANDLE nullptr
-struct DrawArgs { VkQueryPool occ_pool = nullptr; uint32_t occ_query = 0; };
+struct DrawArgs {
+    VkQueryPool occ_pool = nullptr;
+    uint32_t occ_query = 0;
+    uint64_t occ_number = 0;
+    mutable bool occ_issued = false, occ_deferred = false;
+    NvnState* occ_origin = nullptr;
+};
 static uint64_t rec_part_next = 0;
 static volatile uint64_t* occ_host = nullptr;
 static uint64_t occ_part_lo = UINT64_MAX, occ_part_hi = 0;
 static bool occ_on_now = false;   // (RX_VK_OCC_QUERIES: real occlusion counts, which occ_collect writes over the reports)
 static bool occ_queries_on() { return occ_on_now; }
+static bool occ_log_on() { return false; }
+static struct { uint64_t reports, draws, doom_color, doom_run, doom_limit; } occ_st;
 static int64_t ub_gen = 0;
 static uint64_t the_gens[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 static const uint64_t* ubo_gen_for(const NvnState&) { return the_gens; }
@@ -63,6 +71,7 @@ static VkQueryPool occ_pool = VK_NULL_HANDLE;
 #include "cut/part_occ_report.inc"
 ;
 static std::deque<OccReport> occ_pending;
+static void occ_pending_push(const OccReport& o) { occ_pending.push_back(o); }
 #include "cut/part_payload.inc"
 #include "cut/part_occ_struct.inc"
 ;

@@ -71,6 +71,10 @@ struct DrawArgs {
     // (longshot) an occlusion query around the draw, inside its pass (vk_replay.cpp, RX_VK_OCC_QUERIES); none when null
     VkQueryPool occ_pool = VK_NULL_HANDLE;
     uint32_t occ_query = 0;
+    uint64_t occ_number = 0;            // (its number in the shared counter: a deferred batch's query)
+    mutable bool occ_issued = false;    // (the query began; else a return marks the run unknown)
+    mutable bool occ_deferred = false;  // (a fallback batch holds the draw; its query comes at the flush)
+    NvnState* occ_origin = nullptr;     // (the state whose run took the query)
     // (longshot) its op in the stream (a mesh draw's: RX_VK_MESH_CONV=2 finds its arguments converted at the barrier before it)
     const void* op = nullptr;
 };

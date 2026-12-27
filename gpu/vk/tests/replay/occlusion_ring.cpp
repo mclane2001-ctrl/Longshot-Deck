@@ -5,6 +5,11 @@
 #include "std_all.h"
 #include "src_rules.h"
 #include <regex>
+#ifndef _WIN32
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
 #define EXPECT(x) CHECK_MESSAGE((x), #x)
 typedef struct VkQueryPool_T* VkQueryPool;
 typedef struct VkCommandBuffer_T* VkCommandBuffer;
@@ -39,6 +44,9 @@ struct DrawArgs {
     uint32_t first_task = 0;
     VkQueryPool occ_pool = VK_NULL_HANDLE;
     uint32_t occ_query = 0;
+    uint64_t occ_number = 0;
+    mutable bool occ_issued = false, occ_deferred = false;
+    NvnState* occ_origin = nullptr;
 };
 struct Q { uint64_t count = 0; bool avail = false; };
 std::vector<Q> gpu(1 << 16);
@@ -51,7 +59,7 @@ struct {
 } host_obj, *host = &host_obj;
 int guest_cpu_write(uint64_t a, const void* s, uint64_t n) { uint64_t v = 0; std::memcpy(&v, s, n); guest[a] = v; return 0; }
 void memory_cpu_owned(uint64_t, uint64_t) {}
-bool env_on(const char*) { return false; }
+bool env_on(const char* n) { return std::getenv("LS_OCC_LOG_CHILD") && !std::strcmp(n, "RX_VK_OCC_LOG"); }
 bool occ_queries_on() { return true; }
 void occ_draw_counts(uint64_t out[3]);
 int resets = 0, reads = 0;
@@ -67,6 +75,7 @@ void vkResetQueryPool(VkDevice, VkQueryPool, uint32_t first, uint32_t n) {
         gpu[first + i] = {}, sent_in[first + i] = 0;
     }
 }
+void (*pool_read_hook)() = nullptr;
 VkResult vkGetQueryPoolResults(VkDevice, VkQueryPool, uint32_t first, uint32_t n, size_t, void* data, uint64_t stride, int) {
     reads++;
     VkResult r = VK_SUCCESS;
@@ -75,6 +84,11 @@ VkResult vkGetQueryPoolResults(VkDevice, VkQueryPool, uint32_t first, uint32_t n
         w[1] = gpu[first + i].avail;
         if (gpu[first + i].avail) w[0] = gpu[first + i].count;
         else r = VK_NOT_READY;
+    }
+    if (pool_read_hook) {
+        void (*const hook)() = pool_read_hook;
+        pool_read_hook = nullptr;
+        hook();
     }
     return r;
 }
@@ -134,16 +148,18 @@ struct Program { bool fallback_task = false; } prog;
 uint32_t task_batch = 0;
 uint32_t fallback_task_groups(const Program&) { return task_batch; }
 #define SKIP_HERE() return
-enum Path { kDraws, kReturnsEarly, kVertexMissing } path = kDraws;
+enum Path { kDraws, kReturnsEarly, kVertexMissing, kReturnsBeforeGuard } path = kDraws;
 uint64_t samples_each = 0;
 struct { int64_t batched = 0, batches = 0; } mesh_tally;   // (MeshCountDraws)
 bool mesh_in_batch = false;
 VkCommandBuffer replay_handoff_cmd(VkCommandBuffer c) { return c; }
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
+    OccIssue occ_issue{s, d};
     Program& p = prog;
     Program& plain = p;
     (void)s;
 #include "cut/occ_batch.inc"
+    if (path == kReturnsBeforeGuard) return;
     OccGuard occ(cmd, d);
     if (path == kVertexMissing) occ.drop(kOccVertexInput);
     if (path == kReturnsEarly) return;   // (a way out after the pass began: a missing sampler, a buffer not bound...)
@@ -580,9 +596,544 @@ TEST_CASE("occlusion counts: summed once done, visible when not known for sure, 
     }
 }
 
+TEST_CASE("occlusion collection skips reports that cannot write") {
+    occ_pool = (VkQueryPool)1;
+    auto fresh = [] {
+        occ_pending.clear(), occ_freeing.clear();
+        occ_next_all = 0, S = NvnState{}, value = 10, done_value = 0;
+        occ_host = nullptr;
+        resets = reads = 0;
+        for (auto& q : gpu) q = {};
+        for (auto& s : sent_in) s = 0;
+        for (auto& e : occ_slots) e = {};
+        occ_seq = 0, occ_st = {};
+        guest.clear();
+    };
+    NvnState none;
+    none.occ_on = false;
+    fresh();
+    value = 10;
+    begin(S, none);
+    {
+        reset();
+        auto a = draws(2);
+        reset();   // (a reset with no report: its run is dead, addr 0)
+        ran(a, {4, 5});
+        reads = resets = 0;
+        occ_collect();
+        EXPECT(reads == 0 && occ_pending.empty() && occ_freeing.size() == 1 && resets == 0);
+        EXPECT(occ_freeing.front().value == 10);
+        done_value = 10;
+        occ_collect();
+        EXPECT(resets == 1 && occ_freeing.empty() && !gpu[a[0]].avail && !gpu[a[1]].avail);
+    }
+    fresh();
+    value = 20;
+    begin(S, none);
+    {
+        reset();
+        auto a = draws(2);
+        report(0x600, 50);
+        occ_slot_visible(0x600);   // (reported into again: this report is superseded)
+        ran(a, {0, 0});
+        reads = resets = 0;
+        occ_collect();
+        EXPECT(reads == 0 && occ_pending.empty() && occ_freeing.size() == 1 && resets == 0);
+        EXPECT(guest[0x600] == 4096);
+        done_value = 20;
+        occ_collect();
+        EXPECT(resets == 1 && occ_freeing.empty());
+    }
+    fresh();
+    value = 30;
+    begin(S, none);
+    {
+        reset();
+        auto a = draws(1);
+        report(0x700, 60);
+        guest[0x708] = 61;   // (the slot's timestamp moved on)
+        ran(a, {0});
+        reads = resets = 0;
+        occ_collect();
+        EXPECT(reads == 0 && occ_pending.empty() && occ_freeing.size() == 1 && resets == 0);
+        EXPECT(guest[0x700] == 4096);
+        done_value = 30;
+        occ_collect();
+        EXPECT(resets == 1 && occ_freeing.empty());
+    }
+    fresh();
+    value = 40;
+    begin(S, none);
+    {
+        reset();
+        auto a = draws(1);
+        report(0x800, 70);
+        reset();
+        auto b = draws(1);
+        report(0x810, 71);
+        occ_slot_visible(0x810);   // (the middle report is dead)
+        reset();
+        auto c = draws(1);
+        report(0x820, 72);
+        ran(a, {2}), ran(b, {0}), ran(c, {3});
+        done_value = 0;
+        reads = resets = 0;
+        occ_collect();
+        EXPECT(reads == 2);   // (the two live runs: one read each, the dead one skipped)
+        EXPECT(guest[0x800] == 2 && guest[0x810] == 4096 && guest[0x820] == 3);   // (valid reports still written before done)
+        EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && resets == 0);
+        done_value = 40;
+        occ_collect();
+        EXPECT(resets == 1 && occ_freeing.empty());
+        EXPECT(!gpu[a[0]].avail && !gpu[b[0]].avail && !gpu[c[0]].avail);
+    }
+    fresh();
+    value = 50;
+    begin(S, none);
+    {
+        reset();
+        auto a = draws(1);
+        report(0x900, 80);
+        guest[0x908] = 81;   // (dead at the front)
+        reset();
+        auto b = draws(1);
+        report(0x910, 81);
+        ran(a, {0}), ran(b, {4});
+        done_value = 0;
+        reads = resets = 0;
+        occ_collect();
+        EXPECT(reads == 1);
+        EXPECT(guest[0x900] == 4096 && guest[0x910] == 4);   // (the live report behind it is written)
+        EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && resets == 0);
+        done_value = 50;
+        occ_collect();
+        EXPECT(resets == 1 && occ_freeing.empty());
+    }
+}
+
+TEST_CASE("a report that becomes stale while its results are collected is not written") {
+    occ_pool = (VkQueryPool)1;
+    auto fresh = [] {
+        occ_pending.clear(), occ_freeing.clear();
+        occ_next_all = 0, S = NvnState{}, value = 10, done_value = 0;
+        occ_host = nullptr;
+        resets = reads = 0;
+        pool_read_hook = nullptr;
+        for (auto& q : gpu) q = {};
+        for (auto& s : sent_in) s = 0;
+        for (auto& e : occ_slots) e = {};
+        occ_seq = 0, occ_st = {};
+        guest.clear();
+    };
+    NvnState none;
+    none.occ_on = false;
+    const auto run = [&](const char* what, void (*stale)()) {
+        CAPTURE(what);
+        fresh();
+        value = 90;
+        begin(S, none);
+        reset();
+        auto a = draws(1);
+        report(0xD00, 200);
+        reset();
+        auto b = draws(2);
+        report(0xD10, 201);
+        ran(a, {3});
+        ran(b, {4, 5});
+        done_value = 0;
+        reads = resets = 0;
+        pool_read_hook = stale;
+        occ_collect();
+        EXPECT(pool_read_hook == nullptr);
+        EXPECT(reads == 1);   // (both live reports' queries read together)
+        EXPECT(guest[0xD00] == 3);   // (the first report stays live and writes)
+        EXPECT(guest[0xD10] == 4096);   // (the stale report keeps its visible word)
+        EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && resets == 0);
+        EXPECT(occ_freeing.front().first == a[0] && occ_freeing.front().n == 3 && occ_freeing.front().value == value);
+        done_value = value;
+        occ_collect();
+        EXPECT(resets == 1 && occ_freeing.empty());
+        EXPECT(!gpu[a[0]].avail && !gpu[b[0]].avail && !gpu[b[1]].avail);
+    };
+    run("timestamp moved", [] { guest[0xD10 + 8] = 202; });
+    run("slot reported again", [] { occ_slot_visible(0xD10); });
+    run("slot address evicted", [] { occ_slot(0xD10).addr = 0xE10; });
+}
+
+TEST_CASE("an occlusion run stops taking queries after a draw never begins") {
+    occ_pool = (VkQueryPool)1;
+    auto fresh = [] {
+        occ_pending.clear(), occ_freeing.clear();
+        occ_next_all = 0, S = NvnState{}, value = 10, done_value = 0;
+        occ_host = nullptr;
+        resets = reads = 0;
+        begins = ends = 0;
+        begun_twice = false, open_q.clear(), begun_q.clear(), drawn.clear();
+        path = kDraws, samples_each = 0, prog.fallback_task = false, task_batch = 0;
+        for (auto& q : gpu) q = {};
+        for (auto& s : sent_in) s = 0;
+        for (auto& e : occ_slots) e = {};
+        occ_seq = 0, occ_st = {};
+        guest.clear();
+        uint64_t nd[3];
+        occ_draw_counts(nd);
+    };
+    NvnState none;
+    none.occ_on = false;
+    fresh();
+    value = 60;
+    begin(S, none);
+    {
+        reset();
+        DrawArgs d1;
+        occ_take(S, d1);
+        EXPECT(d1.occ_pool && d1.occ_number == 0);
+        sent_in[d1.occ_query] = value;
+        path = kDraws;
+        draw(cmd, S, d1);
+        EXPECT(!S.occ_overflow);   // (a draw that began and ended its query counts normally)
+        DrawArgs d2;
+        occ_take(S, d2);
+        EXPECT(d2.occ_pool && d2.occ_number == 1);
+        sent_in[d2.occ_query] = value;
+        path = kReturnsBeforeGuard;
+        draw(cmd, S, d2);   // (returns before drawing: its query never begins)
+        EXPECT(S.occ_overflow);
+        DrawArgs d3;
+        occ_take(S, d3);
+        EXPECT(!d3.occ_pool);   // (no more queries for this report)
+        path = kDraws;
+        report(0x3200, 90);
+        gpu_runs();
+        done_value = value;
+        reads = resets = 0;
+        occ_collect();
+        EXPECT(occ_pending.empty());
+        EXPECT(guest[0x3200] == 4096);   // (the unknown report stays visible)
+        EXPECT(reads == 0 && resets == 1);
+        EXPECT(!gpu[d1.occ_query].avail && !gpu[d2.occ_query].avail);
+    }
+    fresh();
+    value = 70;
+    begin(S, none);
+    {
+        reset();
+        samples_each = 5;
+        DrawArgs e1;
+        occ_take(S, e1);
+        sent_in[e1.occ_query] = value;
+        draw(cmd, S, e1);
+        DrawArgs e2;
+        occ_take(S, e2);
+        EXPECT(e2.occ_pool && e2.occ_number == e1.occ_number + 1);
+        sent_in[e2.occ_query] = value;
+        draw(cmd, S, e2);
+        EXPECT(!S.occ_overflow);
+        report(0x3210, 91);
+        gpu_runs();
+        done_value = value;
+        occ_collect();
+        EXPECT(guest[0x3210] == 10);   // (both started draws count: 5 + 5)
+        EXPECT(occ_pending.empty());
+    }
+    fresh();
+    value = 80;
+    begin(S, none);
+    {
+        reset();
+        prog.fallback_task = true, task_batch = 2;
+        DrawArgs t;
+        occ_take(S, t);
+        EXPECT(t.occ_pool);
+        sent_in[t.occ_query] = value;
+        t.groups[0] = 5;
+        draw(cmd, S, t);   // (the outer draw's query is dropped for its nested task batches)
+        EXPECT(S.occ_overflow);
+        DrawArgs t2;
+        occ_take(S, t2);
+        EXPECT(!t2.occ_pool);
+        prog.fallback_task = false;
+        path = kDraws;
+        report(0x3220, 92);
+        gpu_runs();
+        done_value = value;
+        reads = resets = 0;
+        occ_collect();
+        EXPECT(guest[0x3220] == 4096 && reads == 0 && resets == 1 && occ_pending.empty());
+    }
+    fresh();
+    value = 85;
+    begin(S, none);
+    {
+        reset();
+        DrawArgs d;
+        occ_take(S, d);
+        EXPECT(d.occ_pool);
+        d.occ_deferred = true;
+        path = kReturnsBeforeGuard;
+        draw(cmd, S, d);   // (a fallback batch keeps the query for its flush)
+        EXPECT(!S.occ_overflow);
+        d.occ_deferred = false;
+        draw(cmd, S, d);   // (without the batch, its never-begun query dooms the run)
+        EXPECT(S.occ_overflow);
+    }
+    fresh();
+    value = 86;
+    begin(S, none);
+    {
+        reset();
+        DrawArgs d;
+        occ_take(S, d);
+        EXPECT(d.occ_pool && d.occ_origin == &S);
+        NvnState O{};
+        O.occ_on = true, O.occ_first = 0, O.occ_next = 1, O.occ_limit = kOccPool, O.occ_overflow = false;
+        d.occ_origin = &O;
+        path = kReturnsBeforeGuard;
+        draw(cmd, S, d);
+        EXPECT(S.occ_overflow && O.occ_overflow);   // (the nested batch's own state is marked too)
+    }
+}
+
+TEST_CASE("occlusion ring room uses a cached tail") {
+    occ_pool = (VkQueryPool)1;
+    auto fresh = [] {
+        occ_pending.clear(), occ_freeing.clear();
+        occ_next_all = 0, S = NvnState{}, value = 10, done_value = 0;
+        occ_host = nullptr, occ_tail_valid = false;
+        resets = reads = 0;
+        for (auto& q : gpu) q = {};
+        for (auto& s : sent_in) s = 0;
+        for (auto& e : occ_slots) e = {};
+        occ_seq = 0, occ_st = {};
+        guest.clear();
+    };
+    NvnState none;
+    none.occ_on = false;
+    fresh();
+    value = 100;
+    {
+        NvnState A = S, B = S;
+        begin(A, none);
+        reset(A);
+        auto qa = draws(3, A);
+        occ_end_buffer(A);
+        begin(B, A);
+        reset(B);
+        auto qb = draws(2, B);
+        report(0xB10, 101, B);   // (first 3)
+        occ_end_buffer(B);
+        report(0xB00, 102, A);   // (first 0, pushed after 3: out of order)
+        EXPECT(qa.size() == 3 && qb.size() == 2 && occ_pending.size() == 2);
+        occ_next_all = kOccPool - kOccBuffer + 1;
+        EXPECT(!occ_room(UINT64_MAX));   // (the tail is 0, not the front's 3)
+        occ_pending_pop();   // (removes 3: the tail stays 0)
+        EXPECT(!occ_room(UINT64_MAX));
+        occ_pending_pop();   // (removes 0: the cache falls back to a fresh scan)
+        EXPECT(occ_room(UINT64_MAX));
+    }
+    fresh();
+    value = 110;
+    begin(S, none);
+    {
+        reset();
+        auto a = draws(2);
+        report(0xB20, 103);
+        ran(a, {1, 0});
+        reset();
+        auto b = draws(2);
+        report(0xB30, 104);
+        done_value = 0;
+        occ_collect();   // (a ready, moved to freeing; b still on the GPU)
+        EXPECT(occ_pending.size() == 1 && occ_freeing.size() == 1);
+        EXPECT(occ_pending.front().first == 2 && occ_freeing.front().first == 0);
+        occ_next_all = kOccPool - kOccBuffer + 1;
+        EXPECT(!occ_room(UINT64_MAX));   // (the freeing entry's first 0 is the tail, not pending's 2)
+        done_value = 110;
+        reads = resets = 0;
+        occ_collect();   // (a reset, b unknown and reset)
+        EXPECT(guest[0xB20] == 1 && guest[0xB30] == 4096);
+        EXPECT(occ_pending.empty() && occ_freeing.empty() && resets == 2);
+        EXPECT(occ_room(UINT64_MAX));   // (nothing left: the cache re-scans)
+    }
+    fresh();
+    value = 120;
+    {
+        occ_next_all = kOccPool - 2;
+        begin(S, none);
+        reset();
+        auto w = draws(2);
+        report(0xB50, 105);   // (first kOccPool - 2)
+        EXPECT(w.size() == 2 && w[1] == kOccPool - 1);
+        reset();
+        auto w2 = draws(2);
+        report(0xB60, 106);   // (first kOccPool: past the ring's end)
+        EXPECT(w2.size() == 2 && w2[0] == 0 && occ_pending.back().first == kOccPool);
+        occ_next_all = kOccPool + kOccPool - kOccBuffer;
+        EXPECT(!occ_room(UINT64_MAX));   // (min is kOccPool - 2, across the wrap; not kOccPool)
+        ran(w, {0, 0}), ran(w2, {0, 0});
+        done_value = 120;
+        reads = resets = 0;
+        occ_collect();
+        EXPECT(guest[0xB50] == 0 && guest[0xB60] == 0);
+        EXPECT(resets == 2 && occ_pending.empty() && occ_freeing.empty());
+        EXPECT(occ_room(UINT64_MAX));
+    }
+    fresh();
+    {
+        occ_next_all = 0;
+        EXPECT(occ_room(UINT64_MAX));   // (cache valid, both deques empty)
+        occ_pending.push_back({0, 0, 0, 1, value, rec_part_next});   // (direct change: cache validity is uncertain)
+        occ_next_all = kOccPool - kOccBuffer + 1;
+        EXPECT(!occ_room(UINT64_MAX));   // (the conservative scan sees first 0)
+    }
+}
+
+TEST_CASE("occlusion collection skips result zeroing and statistics when logging is off") {
+    occ_pool = (VkQueryPool)1;
+    auto fresh = [] {
+        occ_pending.clear(), occ_freeing.clear();
+        occ_next_all = 0, S = NvnState{}, value = 10, done_value = 0;
+        occ_host = nullptr;
+        resets = reads = 0;
+        for (auto& q : gpu) q = {};
+        for (auto& s : sent_in) s = 0;
+        for (auto& e : occ_slots) e = {};
+        occ_seq = 0, occ_st = {};
+        guest.clear();
+    };
+    NvnState none;
+    none.occ_on = false;
+    fresh();
+    value = 130;
+    begin(S, none);
+    {
+        reset();
+        auto a = draws(2);
+        report(0xB70, 108);
+        reset();
+        auto b = draws(2);
+        report(0xB80, 109);
+        ran(a, {3, 4});   // (b is still on the GPU)
+        done_value = 0;
+        reads = resets = 0;
+        occ_st = {};
+        occ_collect();
+        EXPECT(reads == 1);
+        EXPECT(guest[0xB70] == 7 && guest[0xB80] == 4096);
+        EXPECT(occ_pending.size() == 1 && occ_freeing.size() == 1);
+        EXPECT(occ_st.polls == 0 && occ_st.calls == 0 && occ_st.real == 0 && occ_st.zero == 0 && occ_st.unknown == 0 &&
+               occ_st.stale == 0 && occ_st.sum == 0 && occ_st.small == 0 && occ_st.lag == 0 && occ_st.fell_back == 0 &&
+               occ_st.split == 0 && occ_st.ahead == 0 && occ_st.copies == 0 && occ_st.copied == 0 && occ_st.ns == 0 &&
+               occ_st.reports == 0 && occ_st.draws == 0 && occ_st.doom_color == 0 && occ_st.doom_run == 0 && occ_st.doom_limit == 0);
+    }
+    fresh();
+    value = 140;
+    begin(S, none);
+    {
+        occ_host = host_mem.data();
+        occ_host_clear(0, kOccPool);
+        reset();
+        auto c = draws(2);
+        report(0xB90, 110);
+        ran(c, {5, 6});   // (counts ready, but no copy was taken)
+        done_value = 140;   // (submission done: fall back to the pool)
+        reads = resets = 0;
+        occ_st = {};
+        occ_collect();
+        EXPECT(reads == 1 && resets == 1);
+        EXPECT(guest[0xB90] == 11 && occ_pending.empty() && occ_freeing.empty());
+        EXPECT(occ_st.polls == 0 && occ_st.calls == 0 && occ_st.fell_back == 0 && occ_st.real == 0 && occ_st.ns == 0 &&
+               occ_st.reports == 0 && occ_st.draws == 0 && occ_st.doom_color == 0 && occ_st.doom_run == 0 && occ_st.doom_limit == 0);
+        occ_host = nullptr;
+    }
+}
+
+TEST_CASE("occlusion diagnostics count reports and doom reasons when logging is on") {
+    if (!std::getenv("LS_OCC_LOG_CHILD")) {
+#ifdef _WIN32
+        char path[4096];
+        const DWORD n = GetModuleFileNameA(nullptr, path, sizeof path);
+        const std::string exe(path, n);
+        const std::string cmd = "set LS_OCC_LOG_CHILD=1&& \"" + exe +
+                                "\" --test-case=\"occlusion diagnostics count reports and doom reasons when logging is on\" > NUL 2>&1";
+#else
+        char path[4096];
+        const ssize_t n = readlink("/proc/self/exe", path, sizeof path);
+        const std::string exe(path, n > 0 ? (size_t)n : 0);
+        const std::string cmd = "LS_OCC_LOG_CHILD=1 \"" + exe +
+                                "\" --test-case=\"occlusion diagnostics count reports and doom reasons when logging is on\" >/dev/null 2>&1";
+#endif
+        EXPECT(!exe.empty());
+        EXPECT(std::system(cmd.c_str()) == 0);
+        return;
+    }
+    occ_pool = (VkQueryPool)1;
+    auto fresh = [] {
+        occ_pending.clear(), occ_freeing.clear();
+        occ_next_all = 0, S = NvnState{}, value = 10, done_value = 0;
+        occ_host = nullptr;
+        resets = reads = 0;
+        for (auto& q : gpu) q = {};
+        for (auto& s : sent_in) s = 0;
+        for (auto& e : occ_slots) e = {};
+        occ_seq = 0, occ_st = {};
+        guest.clear();
+    };
+    NvnState none;
+    none.occ_on = false;
+    fresh();
+    EXPECT(occ_log_on());
+    value = 150;
+    begin(S, none);
+    reset();
+    auto a = draws(2);
+    report(0xC00, 111);
+    reset();
+    S.chmask.mask = 0xF;
+    auto b = draws(1);
+    S.chmask.mask = 0;
+    report(0xC10, 112);
+    EXPECT(b.empty());
+    reset();
+    auto c = draws((int)kOccRun + 1);
+    report(0xC20, 113);
+    reset();
+    S.occ_limit = S.occ_next + 1;
+    auto d = draws(2);
+    report(0xC30, 114);
+    EXPECT(a.size() == 2 && c.size() == kOccRun && d.size() == 1);
+    EXPECT(occ_st.reports == 4);
+    EXPECT(occ_st.draws == 2 + 1 + (kOccRun + 1) + 2);
+    EXPECT(occ_st.doom_color == 1 && occ_st.doom_run == 1 && occ_st.doom_limit == 1);
+}
+
 TEST_CASE("the wiring: every draw takes its query before it is recorded; each draw command right after its query's issue") {
     const std::string replay = read_repo_file("gpu/vk/vk_replay.cpp"), draw = read_repo_file("gpu/vk/vk_draw.cpp");
     CHECK(src_has(src_block(replay, "bool occ_copy_wanted()"), "return dev.policy.occ_copy;"));
+    {
+        const std::string collect = src_block(replay, "void occ_collect() {");
+        CHECK(!src_has(collect, "got.assign"));
+        CHECK(!src_has(collect, "std::fill"));
+        CHECK(src_has(collect, "got_buf.reset(new uint64_t[need]);"));
+        CHECK(src_has(collect, "const auto t0 = log_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};"));
+        CHECK(src_has(collect, "const bool log_on = occ_log_on();"));
+        CHECK(src_has(collect, "if (log_on) occ_st.polls++"));
+        CHECK(src_has(collect, "if (!all && occ_host && o.value && done >= o.value)"));
+        CHECK(src_has(collect, "if (log_on) {\n        occ_st.calls++"));
+        CHECK(src_has(collect, "vk: occlusion runs: %llu reports, %llu draws"));
+        CHECK(src_has(collect, "%llu colour draws"));
+        CHECK(src_has(collect, "%llu 256-draw limit"));
+    }
+    {
+        const std::string take = src_block(replay, "void occ_take(NvnState& s, DrawArgs& da");
+        CHECK(src_has(take, "const bool log_on = !plan && occ_log_on();"));
+        CHECK(src_has(take, "if (log_on) occ_st.draws++;"));
+        CHECK(src_has(take, "occ_st.doom_color++;"));
+        CHECK(src_has(take, "occ_st.doom_run++;"));
+        CHECK(src_has(take, "occ_st.doom_limit++;"));
+        const std::string reported = src_block(replay, "void occ_reported(const OccRun& run");
+        CHECK(src_has(reported, "if (run.samples && occ_log_on()) occ_st.reports++;"));
+    }
     const std::string loop = src_block(replay, "void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p");
     for (const char* c : {"case NOP_DRAW: {", "case NOP_DRAW_IDX: {", "case NOP_DRAW_INDIRECT: {", "case NOP_DRAW_MESH: {"}) {
         CAPTURE(c);
@@ -638,4 +1189,5 @@ TEST_CASE("the wiring: every draw takes its query before it is recorded; each dr
         if (next != calls.end()) CHECK(no_way_out(at, *next));
     }
     src_in_order(src_block(fn, "if (plain.fallback_task && !d.indirect) {"), {"batch.occ_pool = VK_NULL_HANDLE", "draw(cmd, s, batch);"});
+    CHECK(src_has(draw, "if (d.occ_pool) d.occ_deferred = true;"));
 }

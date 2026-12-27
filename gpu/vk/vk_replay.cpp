@@ -29,6 +29,7 @@
 #include <thread>
 #include <string>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -1300,6 +1301,50 @@ struct OccFree {
 };
 std::deque<OccFree> occ_freeing;
 uint64_t occ_next_all = 0;           // (the next query's number, for every queue)
+// (longshot) The oldest query any waiting or freeing report holds, cached for occ_room: pushes lower it, a pop of the
+// oldest or any direct change of the deques invalidates it and occ_room scans again. Out-of-order queues, split runs,
+// free entries, resets and ring wrap all leave the minimum across both deques right.
+uint64_t occ_tail_cached = UINT64_MAX;
+size_t occ_tail_pending_n = 0, occ_tail_freeing_n = 0;
+uint64_t occ_tail_pending_front = 0, occ_tail_pending_back = 0, occ_tail_freeing_front = 0, occ_tail_freeing_back = 0;
+bool occ_tail_valid = false;
+void occ_tail_snapshot() {
+    occ_tail_pending_n = occ_pending.size(), occ_tail_freeing_n = occ_freeing.size();
+    occ_tail_pending_front = occ_pending.empty() ? 0 : occ_pending.front().first;
+    occ_tail_pending_back = occ_pending.empty() ? 0 : occ_pending.back().first;
+    occ_tail_freeing_front = occ_freeing.empty() ? 0 : occ_freeing.front().first;
+    occ_tail_freeing_back = occ_freeing.empty() ? 0 : occ_freeing.back().first;
+}
+bool occ_tail_unchanged() {
+    if (!occ_tail_valid || occ_pending.size() != occ_tail_pending_n || occ_freeing.size() != occ_tail_freeing_n) return false;
+    if (!occ_pending.empty() &&
+        (occ_pending.front().first != occ_tail_pending_front || occ_pending.back().first != occ_tail_pending_back)) return false;
+    if (!occ_freeing.empty() &&
+        (occ_freeing.front().first != occ_tail_freeing_front || occ_freeing.back().first != occ_tail_freeing_back)) return false;
+    return true;
+}
+void occ_pending_push(const OccReport& o) {
+    occ_pending.push_back(o);
+    if (occ_tail_valid) occ_tail_cached = std::min(occ_tail_cached, o.first), occ_tail_snapshot();
+}
+void occ_pending_pop() {
+    const uint64_t first = occ_pending.front().first;
+    occ_pending.pop_front();
+    if (!occ_tail_valid) return;
+    if (first == occ_tail_cached) occ_tail_valid = false;
+    else occ_tail_snapshot();
+}
+void occ_freeing_push(const OccFree& f) {
+    occ_freeing.push_back(f);
+    if (occ_tail_valid) occ_tail_cached = std::min(occ_tail_cached, f.first), occ_tail_snapshot();
+}
+void occ_freeing_pop() {
+    const uint64_t first = occ_freeing.front().first;
+    occ_freeing.pop_front();
+    if (!occ_tail_valid) return;
+    if (first == occ_tail_cached) occ_tail_valid = false;
+    else occ_tail_snapshot();
+}
 // (each report slot's latest report: a count is written only over the report it belongs to. The timestamp word alone
 // was not enough: two reports into one slot within a tick (~0.5 us at RX_VK_TS_SCALE 0.1) look the same)
 // Kept in a direct-mapped table (no allocation, one cache line a lookup): a slot that shares an entry with another evicts
@@ -1313,6 +1358,8 @@ uint64_t occ_seq = 0;
 OccSlot& occ_slot(uint64_t addr) { return occ_slots[(size_t)((addr >> 4) * 0x9E3779B97F4A7C15ull >> 50)]; }
 struct {
     uint64_t real, zero, unknown, stale, lag, calls, polls, ns, sum, small, creal, czero, split, ahead, copies, copied, fell_back;
+    // (diagnostics for batching/look-ahead: draws and reports, and runs doomed before their report closes)
+    uint64_t reports, draws, doom_color, doom_run, doom_limit;
 } occ_st;
 
 bool occ_log_on() {
@@ -1410,9 +1457,13 @@ void occ_reset(uint64_t first, uint64_t n) {
 /// Room in the ring for another command buffer's queries. oldest_open: the first query of the oldest run still open in any
 /// queue's state (taken, not in occ_pending yet; UINT64_MAX: none)
 bool occ_room(uint64_t oldest_open) {
-    uint64_t tail = std::min(oldest_open, occ_next_all);
-    for (const OccReport& o : occ_pending) tail = std::min(tail, o.first);   // (two queues' reports can come out of order)
-    for (const OccFree& f : occ_freeing) tail = std::min(tail, f.first);
+    if (!occ_tail_unchanged()) {   // (scan again when the cached tail may be stale or was never taken)
+        uint64_t t = UINT64_MAX;
+        for (const OccReport& o : occ_pending) t = std::min(t, o.first);   // (two queues' reports can come out of order)
+        for (const OccFree& f : occ_freeing) t = std::min(t, f.first);
+        occ_tail_cached = t, occ_tail_valid = true, occ_tail_snapshot();
+    }
+    const uint64_t tail = std::min({occ_tail_cached, oldest_open, occ_next_all});
     return occ_queries_on() && occ_next_all - tail + kOccBuffer <= kOccPool;
 }
 /// A command buffer's replay begins on state s: its numbering from the counter every queue shares. When another queue's
@@ -1423,8 +1474,8 @@ void occ_begin_buffer(NvnState& s, uint64_t value, uint64_t oldest_open) {
     if (s.occ_next != occ_next_all) {
         if (s.occ_on) {
             if (s.occ_next > s.occ_first)
-                occ_pending.push_back({0, 0, s.occ_first, s.occ_next - s.occ_first, value, rec_part_next});
-            if (s.occ_next > s.occ_first || !s.occ_overflow) occ_st.split++;
+                occ_pending_push({0, 0, s.occ_first, s.occ_next - s.occ_first, value, rec_part_next});
+            if (occ_log_on() && (s.occ_next > s.occ_first || !s.occ_overflow)) occ_st.split++;
             s.occ_overflow = true;
             s.occ_first = occ_next_all;
         }
@@ -1443,7 +1494,7 @@ void occ_state_copied(NvnState& s) {
 /// A samples-passed reset (NOP_RESET_COUNTER): a run begins; one still open had no report: its queries are freed
 void occ_counter_reset(NvnState& s, uint64_t value, bool plan = false) {   // (plan: plan_run's walk, the state alone)
     if (!plan && s.occ_on && s.occ_next > s.occ_first)
-        occ_pending.push_back({0, 0, s.occ_first, s.occ_next - s.occ_first, value, rec_part_next});
+        occ_pending_push({0, 0, s.occ_first, s.occ_next - s.occ_first, value, rec_part_next});
     s.occ_on = s.occ_next < s.occ_limit;
     s.occ_first = s.occ_next;
     s.occ_overflow = false;
@@ -1452,13 +1503,13 @@ void occ_counter_reset(NvnState& s, uint64_t value, bool plan = false) {   // (p
 /// The run a report counts, closed (NOP_REPORT_COUNTER)
 struct OccRun {
     uint64_t first = 0, n = 0;
-    bool counted = false, color = false;
+    bool counted = false, color = false, samples = false;
 };
 OccRun occ_close(NvnState& s, bool samples_passed) {
     OccRun r;
     if (!samples_passed || !s.occ_on) return r;
     r.first = s.occ_first, r.n = s.occ_next - s.occ_first;
-    r.counted = !s.occ_overflow, r.color = s.occ_color;
+    r.counted = !s.occ_overflow, r.color = s.occ_color, r.samples = true;
     s.occ_on = false, s.occ_overflow = false;
     return r;
 }
@@ -1473,9 +1524,10 @@ uint64_t occ_slot_next(uint64_t addr) {
 /// frame generation's recordings begin with their own)
 void occ_reported(const OccRun& run, uint64_t addr, uint64_t ts, bool flag_written, uint64_t value) {
     if (!occ_pool) return;
+    if (run.samples && occ_log_on()) occ_st.reports++;
     const uint64_t seq = occ_slot_next(addr);
     if (run.n)
-        occ_pending.push_back({run.counted && !flag_written ? addr : 0, ts, run.first, run.n, value, rec_part_next, run.color, seq});
+        occ_pending_push({run.counted && !flag_written ? addr : 0, ts, run.first, run.n, value, rec_part_next, run.color, seq});
 }
 /// A samples-passed report the replay has not reached yet (its queue stopped at an event wait): "visible" now, so the game
 /// never reads an older count there in the meantime; an older count still waiting for the slot is not written
@@ -1488,7 +1540,7 @@ void occ_slot_visible(uint64_t addr) {
     // (no memory_cpu_owned: the slot was made the CPU's when it was last reported, and will be again when this report is
     // replayed; ~1,500 more words a frame made every write-back's cut dearer)
     guest_cpu_write(addr, &kOccVisible, 8);
-    occ_st.ahead++;
+    if (occ_log_on()) occ_st.ahead++;
 }
 /// The reports whose queries are done, written into the game's slots (the replay thread, as a recording begins). The
 /// queries of every waiting report are asked for at once, as one run of the ring (two calls where it wraps), without a wait;
@@ -1504,14 +1556,15 @@ void occ_collect() {
         done = completed();
         have_done = true;
         while (!occ_freeing.empty() && done >= occ_freeing.front().value) {
-            occ_reset(occ_freeing.front().first, occ_freeing.front().n);
-            occ_freeing.pop_front();
+            const OccFree f = occ_freeing.front();
+            occ_reset(f.first, f.n);
+            occ_freeing_pop();
         }
     }
     if (occ_pending.empty()) return;
 #ifdef MKWVK_IN_VK_REPLAY
-    // Fast-exit & bounded batch when reading from the query pool (!occ_host): skip vkGetQueryPoolResults and got.assign
-    // while the oldest pending occlusion report's part has not yet been flushed or completed on rec_timeline.
+    // Fast-exit & bounded batch when reading from the query pool (!occ_host): skip vkGetQueryPoolResults and result-buffer
+    // preparation while the oldest pending occlusion report's part has not yet been flushed or completed on rec_timeline.
     uint64_t rec_done = UINT64_MAX;
     const bool use_rec_gate = !occ_host && rec_timeline && !failed_submit_epoch.load(std::memory_order_acquire);
     if (use_rec_gate) {
@@ -1530,57 +1583,156 @@ void occ_collect() {
         }
     }
 #endif
-    const auto t0 = std::chrono::steady_clock::now();
+    const bool log_on = occ_log_on();
+    const auto t0 = log_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!have_done) done = completed();
     // (the waiting reports' queries follow on from each other: each run starts where the last one ended; a gap (two
     // queues' runs reported out of order) ends the batch there and the rest wait for the next call)
     const uint64_t first = occ_pending.front().first;
-    uint64_t end = first;
+    uint64_t read_end = first;
     size_t span = 0;
     for (const OccReport& o : occ_pending) {
-        if (o.first != end) break;
+        if (o.first != read_end) break;
 #ifdef MKWVK_IN_VK_REPLAY
         if (use_rec_gate && span > 0 && rec_done != UINT64_MAX && o.part) {
             const OccPartSeq& ops = occ_part_seqs[o.part & 255];
             if (ops.part == o.part && rec_done < ops.seq) break;
         }
 #endif
-        end += o.n, span++;
+        read_end += o.n, span++;
     }
-    static std::vector<uint64_t> got;   // (count, availability) for each query of [first, end)
-    got.assign(2 * (end - first), 0);
+    // (reports that cannot write their slot need no pool result: a run with no count, a slot reported into again, or
+    // a timestamp moved on. A dead report with a submission value retires at once; its reset still waits for that
+    // submission (occ_freeing).)
+    static std::vector<uint8_t> dead;
+    dead.resize(span);
+    for (size_t r = 0; r < span; r++) {
+        const OccReport& o = occ_pending[r];
+        bool d = false;
+        if (!o.addr) {
+            d = true;
+        } else {
+            const OccSlot& e = occ_slot(o.addr);
+            if (e.addr != o.addr || e.seq != o.seq) {
+                d = true;
+            } else {
+                uint64_t ts = 0;
+                host->gpu_read(o.addr + 8, &ts, 8);
+                d = ts != o.ts;
+            }
+        }
+        dead[r] = d ? 1 : 0;
+    }
+    // (query results overwrite this buffer; no zero fill is needed: every entry that is read is written first)
+    static std::unique_ptr<uint64_t[]> got_buf;
+    static size_t got_cap = 0;
+    const size_t need = (size_t)(2 * (read_end - first));
+    if (need > got_cap) {
+        got_buf.reset(new uint64_t[need]);
+        got_cap = need;
+    }
+    uint64_t* const got = got_buf.get();
     const auto pool_read = [&](uint64_t from, uint64_t to) {   // (the queries [first + from, first + to), from the pool)
         for (uint64_t i = from; i < to;) {
             const uint64_t at = (first + i) % kOccPool, k = std::min(to - i, kOccPool - at);
-            vkGetQueryPoolResults(dev.device, occ_pool, (uint32_t)at, (uint32_t)k, k * 16, got.data() + 2 * i, 16,
+            vkGetQueryPoolResults(dev.device, occ_pool, (uint32_t)at, (uint32_t)k, k * 16, got + 2 * i, 16,
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);   // (VK_NOT_READY: some not done)
             i += k;
         }
     };
     if (occ_host) {   // (occlusion_copy: their copies. One is there once its availability word is set and its count written)
-        for (uint64_t i = 0; i < end - first; i++) {
-            const uint64_t at = (first + i) % kOccPool;
-            const uint64_t a = occ_host[2 * at + 1], c = occ_host[2 * at];
-            got[2 * i] = c, got[2 * i + 1] = a && c != kOccUnread;
+        for (size_t r = 0; r < span; r++) {
+            const OccReport& o = occ_pending[r];
+            if (dead[r] && o.value) continue;
+            const uint64_t from = o.first - first;
+            for (uint64_t i = 0; i < o.n; i++) {
+                const uint64_t at = (o.first + i) % kOccPool;
+                const uint64_t a = occ_host[2 * at + 1], c = occ_host[2 * at];
+                got[2 * (from + i)] = c, got[2 * (from + i) + 1] = a && c != kOccUnread;
+            }
         }
-    } else {
-        pool_read(0, end - first);
+    } else {   // (one read for each contiguous run of reports whose result is needed)
+        uint64_t lo = UINT64_MAX, hi = 0;
+        for (size_t r = 0; r < span; r++) {
+            const OccReport& o = occ_pending[r];
+            if (dead[r] && o.value) continue;
+            const uint64_t from = o.first - first;
+            if (lo != UINT64_MAX && from != hi) {
+                pool_read(lo, hi);
+                lo = UINT64_MAX;
+            }
+            if (lo == UINT64_MAX) lo = from;
+            hi = from + o.n;
+        }
+        if (lo != UINT64_MAX) pool_read(lo, hi);
     }
+    if (log_on) occ_st.polls++;
+    uint64_t end = first;
+    uint64_t latest = 0;   // (the last submission these queries went out in)
     size_t ready = 0;
     for (size_t r = 0; r < span; r++) {
-        const OccReport& o = occ_pending[r];
-        const uint64_t from = o.first - first, to = from + o.n;
+        const OccReport& o = occ_pending.front();
         bool all = true;
-        for (uint64_t i = from; i < to && all; i++) all = got[2 * i + 1] != 0;
-        if (!all && occ_host && o.value && done >= o.value) {   // (its submission done: what its copy did not have, from the pool)
-            std::fill(got.begin() + 2 * from, got.begin() + 2 * to, 0);
-            pool_read(from, to);
-            occ_st.fell_back += o.n;
+        uint64_t sum = 0;
+        if (!(dead[r] && o.value)) {
+            const uint64_t from = o.first - first, to = from + o.n;
+            // (availability and the sum in one pass: a query not available stops both; a missing one is unknown)
+            for (uint64_t i = from; i < to; i++) {
+                if (!got[2 * i + 1]) {
+                    all = false;
+                    break;
+                }
+                sum += got[2 * i];
+            }
+            if (!all && occ_host && o.value && done >= o.value) {   // (its submission done: what its copy did not have, from the pool)
+                pool_read(from, to);
+                if (log_on) occ_st.fell_back += o.n;
+                all = true, sum = 0;
+                for (uint64_t i = from; i < to; i++) {
+                    if (!got[2 * i + 1]) {
+                        all = false;
+                        break;
+                    }
+                    sum += got[2 * i];
+                }
+            }
+            if (!all && !(o.value && done >= o.value)) break;   // (still on the GPU: it and those after it wait)
         }
-        if (!all && !(o.value && done >= o.value)) break;   // (still on the GPU: it and those after it wait)
+        const uint64_t next_end = o.first + o.n;
+        latest = std::max(latest, o.value);
+        if (dead[r]) {
+            if (o.addr && log_on) occ_st.stale++;   // (reported again before this one was done: the newer one stands)
+        } else if (o.addr && all) {
+            static const bool dry = env_on("RX_VK_OCC_DRY");   // (a test: the queries made and read, the reports left at 4096)
+            bool live = true;
+            if (!dry) {   // (the slot may have changed while the queries were read: only its report writes)
+                const OccSlot& e = occ_slot(o.addr);
+                if (e.addr != o.addr) live = false;
+                if (e.seq != o.seq) live = false;
+                if (live) {
+                    uint64_t ts = 0;
+                    host->gpu_read(o.addr + 8, &ts, 8);
+                    if (ts != o.ts) live = false;
+                }
+            }
+            if (!live) {
+                if (log_on) occ_st.stale++;
+            } else {
+                if (!dry) guest_cpu_write(o.addr, &sum, 8);
+                if (log_on) {
+                    (sum ? occ_st.real : occ_st.zero)++;
+                    occ_st.sum += sum, occ_st.small += sum && sum < 64;
+                    if (o.color) (sum ? occ_st.creal : occ_st.czero)++;
+                    occ_st.lag += rec_part_next - o.part;
+                }
+            }
+        } else if (o.addr) {
+            if (log_on) occ_st.unknown++;
+        }
+        end = next_end;
+        occ_pending_pop();
         ready++;
     }
-    occ_st.polls++;
     if (!ready) {
         const OccReport& o = occ_pending.front();
         static int logged;
@@ -1588,66 +1740,43 @@ void occ_collect() {
             logf("vk: occlusion queries: a report has waited %llu recordings (value %llu, done %llu, %zu waiting)",
                  (unsigned long long)(rec_part_next - o.part), (unsigned long long)o.value, (unsigned long long)done,
                  occ_pending.size());
-        occ_st.ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (log_on) occ_st.ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         return;
-    }
-    end = occ_pending[ready - 1].first + occ_pending[ready - 1].n;
-    uint64_t latest = 0;   // (the last submission these queries went out in)
-    for (size_t r = 0; r < ready; r++) {
-        const OccReport& o = occ_pending.front();
-        latest = std::max(latest, o.value);
-        bool all = true;
-        uint64_t sum = 0;
-        for (uint64_t i = o.first - first; i < o.first - first + o.n; i++) {
-            if (!got[2 * i + 1]) all = false;   // (its draw did not draw: its query never begun, unknown)
-            else sum += got[2 * i];
-        }
-        if (o.addr && all) {
-            uint64_t ts = 0;
-            host->gpu_read(o.addr + 8, &ts, 8);
-            const OccSlot& e = occ_slot(o.addr);
-            static const bool dry = env_on("RX_VK_OCC_DRY");   // (a test: the queries made and read, the reports left at 4096)
-            if (ts == o.ts && e.addr == o.addr && e.seq == o.seq) {
-                if (!dry) guest_cpu_write(o.addr, &sum, 8);
-                (sum ? occ_st.real : occ_st.zero)++;
-                occ_st.sum += sum, occ_st.small += sum && sum < 64;
-                if (o.color) (sum ? occ_st.creal : occ_st.czero)++;
-                occ_st.lag += rec_part_next - o.part;
-            } else {
-                occ_st.stale++;   // (reported again before this one was done: the newer one stands)
-            }
-        } else if (o.addr) {
-            occ_st.unknown++;
-        }
-        occ_pending.pop_front();
     }
     // (reset once the GPU has finished their submissions: at once when it has, else at a later call. In order of value:
     // a later batch waits behind an earlier one)
     if (done >= latest && occ_freeing.empty()) occ_reset(first, end - first);
-    else occ_freeing.push_back({first, end - first, std::max(latest, occ_freeing.empty() ? 0 : occ_freeing.back().value)});
-    occ_st.calls++;
-    occ_st.ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-    const uint64_t n = occ_st.real + occ_st.zero + occ_st.unknown + occ_st.stale;
-    if (occ_log_on() && n >= 5000) {
-        const uint64_t w = occ_st.real + occ_st.zero;
-        uint64_t nd[3] = {0, 0, 0};   // (vk_draw.cpp: queries left unbegun, by why)
-        occ_draw_counts(nd);
-        logf("vk: occlusion queries: %llu reports written (%llu of them 0, %.1f%%), %llu left visible (a draw did not draw), "
-             "%llu reported again first; written %.1f recordings after the report; %zu waiting; %llu reads (%llu wrote), %.1f us each; "
-             "the others: %.0f samples on average, %llu under 64; runs with colour draws %llu (%llu of them 0); "
-             "queries not begun: %llu draws returned before drawing, %llu with vertex input not all bound, %llu task batches; "
-             "%llu runs split by another queue's queries; %llu slots made visible ahead of a stopped queue; "
-             "%llu copies, %.1f queries each, %llu queries read from the pool after their copy (occlusion_copy)",
-             (unsigned long long)w, (unsigned long long)occ_st.zero, w ? 100.0 * occ_st.zero / w : 0.0,
-             (unsigned long long)occ_st.unknown, (unsigned long long)occ_st.stale, w ? (double)occ_st.lag / w : 0.0,
-             occ_pending.size(), (unsigned long long)occ_st.polls, (unsigned long long)occ_st.calls,
-             occ_st.polls ? occ_st.ns / 1e3 / occ_st.polls : 0.0, occ_st.real ? (double)occ_st.sum / occ_st.real : 0.0,
-             (unsigned long long)occ_st.small, (unsigned long long)(occ_st.creal + occ_st.czero), (unsigned long long)occ_st.czero,
-             (unsigned long long)nd[0], (unsigned long long)nd[1], (unsigned long long)nd[2], (unsigned long long)occ_st.split,
-             (unsigned long long)occ_st.ahead, (unsigned long long)occ_st.copies,
-             occ_st.copies ? (double)occ_st.copied / occ_st.copies : 0.0, (unsigned long long)occ_st.fell_back);
-        occ_st = {};
-        occ_list_log();
+    else occ_freeing_push({first, end - first, std::max(latest, occ_freeing.empty() ? 0 : occ_freeing.back().value)});
+    if (log_on) {
+        occ_st.calls++;
+        occ_st.ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        const uint64_t n = occ_st.real + occ_st.zero + occ_st.unknown + occ_st.stale;
+        if (n >= 5000) {
+            const uint64_t w = occ_st.real + occ_st.zero;
+            uint64_t nd[3] = {0, 0, 0};   // (vk_draw.cpp: queries left unbegun, by why)
+            occ_draw_counts(nd);
+            logf("vk: occlusion queries: %llu reports written (%llu of them 0, %.1f%%), %llu left visible (a draw did not draw), "
+                 "%llu reported again first; written %.1f recordings after the report; %zu waiting; %llu reads (%llu wrote), %.1f us each; "
+                 "the others: %.0f samples on average, %llu under 64; runs with colour draws %llu (%llu of them 0); "
+                 "queries not begun: %llu draws returned before drawing, %llu with vertex input not all bound, %llu task batches; "
+                 "%llu runs split by another queue's queries; %llu slots made visible ahead of a stopped queue; "
+                 "%llu copies, %.1f queries each, %llu queries read from the pool after their copy (occlusion_copy)",
+                 (unsigned long long)w, (unsigned long long)occ_st.zero, w ? 100.0 * occ_st.zero / w : 0.0,
+                 (unsigned long long)occ_st.unknown, (unsigned long long)occ_st.stale, w ? (double)occ_st.lag / w : 0.0,
+                 occ_pending.size(), (unsigned long long)occ_st.polls, (unsigned long long)occ_st.calls,
+                 occ_st.polls ? occ_st.ns / 1e3 / occ_st.polls : 0.0, occ_st.real ? (double)occ_st.sum / occ_st.real : 0.0,
+                 (unsigned long long)occ_st.small, (unsigned long long)(occ_st.creal + occ_st.czero), (unsigned long long)occ_st.czero,
+                 (unsigned long long)nd[0], (unsigned long long)nd[1], (unsigned long long)nd[2], (unsigned long long)occ_st.split,
+                 (unsigned long long)occ_st.ahead, (unsigned long long)occ_st.copies,
+                 occ_st.copies ? (double)occ_st.copied / occ_st.copies : 0.0, (unsigned long long)occ_st.fell_back);
+            logf("vk: occlusion runs: %llu reports, %llu draws (%.2f a report); doomed before close: %llu colour draws, "
+                 "%llu 256-draw limit, %llu ring limit",
+                 (unsigned long long)occ_st.reports, (unsigned long long)occ_st.draws,
+                 occ_st.reports ? (double)occ_st.draws / occ_st.reports : 0.0, (unsigned long long)occ_st.doom_color,
+                 (unsigned long long)occ_st.doom_run, (unsigned long long)occ_st.doom_limit);
+            occ_st = {};
+            occ_list_log();
+        }
     }
 }
 
@@ -1668,7 +1797,7 @@ void occ_copy_part(VkCommandBuffer cmd) {
         VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.memoryBarrierCount = 1, di.pMemoryBarriers = &mb;
         vkCmdPipelineBarrier2(cmd, &di);
-        occ_st.copies++, occ_st.copied += occ_part_hi - occ_part_lo;
+        if (occ_log_on()) occ_st.copies++, occ_st.copied += occ_part_hi - occ_part_lo;
     }
     occ_part_lo = UINT64_MAX, occ_part_hi = 0;
 }
@@ -1681,18 +1810,29 @@ bool occ_all() {
 /// A draw's query while a run counts
 void occ_take(NvnState& s, DrawArgs& da, bool plan = false) {   // (plan: plan_run's walk, the state alone)
     if (!s.occ_on || !s.render_enabled || s.raster_discard) return;
+    const bool log_on = !plan && occ_log_on();
+    if (log_on) occ_st.draws++;
     // (only runs of depth-only draws are counted: the game's bounding boxes. A run with a draw that writes colour stays
     // "visible": a query's end waits for its draw to finish, and around the scene's real draws that took ~0.9 ms of GPU time a
     // frame in the Market (RTX 3090) for a few more objects left out. RX_VK_OCC_QUERIES=2: every run counted)
     const bool color = s.chmask.mask != 0;
     s.occ_color |= color;
     if (s.occ_overflow) return;   // (its count unknown already: no more queries for it)
-    if (s.occ_next - s.occ_first >= kOccRun || s.occ_next >= s.occ_limit || (color && !occ_all())) {
+    const bool over_run = s.occ_next - s.occ_first >= kOccRun;
+    const bool over_limit = !over_run && s.occ_next >= s.occ_limit;
+    const bool over_color = !over_run && !over_limit && color && !occ_all();
+    if (over_run || over_limit || over_color) {
         s.occ_overflow = true;
+        if (log_on) {
+            if (over_run) occ_st.doom_run++;   // (the 256-draw limit)
+            else if (over_limit) occ_st.doom_limit++;   // (the ring limit)
+            else occ_st.doom_color++;   // (a colour draw in a depth-only run)
+        }
         return;
     }
     const uint64_t q = s.occ_next++;
     da.occ_pool = occ_pool, da.occ_query = (uint32_t)(q % kOccPool);
+    da.occ_number = q, da.occ_origin = &s, da.occ_issued = false, da.occ_deferred = false;
     if (occ_host && !plan) occ_part_lo = std::min(occ_part_lo, q), occ_part_hi = std::max(occ_part_hi, q + 1);
 }
 

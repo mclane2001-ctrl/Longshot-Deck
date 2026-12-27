@@ -13943,7 +13943,8 @@ struct OccGuard {
     VkQueryPool pool = VK_NULL_HANDLE;
     uint32_t q = 0;
     bool begun = false;
-    OccGuard(VkCommandBuffer c, const DrawArgs& d) : cmd(c), pool(d.occ_pool), q(d.occ_query) {}
+    bool* issued = nullptr;   // (DrawArgs::occ_issued: the for-this-draw query began)
+    OccGuard(VkCommandBuffer c, const DrawArgs& d) : cmd(c), pool(d.occ_pool), q(d.occ_query), issued(&d.occ_issued) {}
     OccGuard(const OccGuard&) = delete;
     OccGuard& operator=(const OccGuard&) = delete;
     /// the draw command comes next: its query begins
@@ -13951,6 +13952,7 @@ struct OccGuard {
         if (!pool || begun) return;
         vkCmdBeginQuery(cmd, pool, q, dev.occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
         begun = true;
+        if (issued) *issued = true;
     }
     /// the draw's count would not be the game's (why: OccNotBegun): its query is never begun
     void drop(OccNotBegun why) {
@@ -13968,6 +13970,19 @@ struct OccGuard {
     ~OccGuard() {
         if (begun) vkCmdEndQuery(cmd, pool, q);
         else drop(kOccReturned);
+    }
+};
+/// (longshot) Every way out of draw(): a draw that returns without beginning its occlusion query makes its run's count
+/// unknown (occ_take then takes no more queries for it). A draw a fallback batch holds is begun at its flush instead.
+struct OccIssue {
+    NvnState& s;
+    const DrawArgs& d;
+    ~OccIssue() {
+        if (!d.occ_pool || d.occ_issued || d.occ_deferred) return;
+        s.occ_overflow = true;
+        NvnState* origin = d.occ_origin;
+        if (origin && origin != &s && origin->occ_on && d.occ_number >= origin->occ_first && d.occ_number < origin->occ_next)
+            origin->occ_overflow = true;
     }
 };
 
@@ -16164,6 +16179,9 @@ BatchTake fallback_batch_take(VkCommandBuffer cmd, NvnState& s, Program& p, cons
     if (fits && fallback_keep(p, d, (uint32_t)batch.size())) {
         batch.push_back({s, d, fallback_draw_records, fallback_draw_offset, fallback_payload_address, fallback_records_address,
                          fallback_indirect_input, fallback_kept().area});
+        // (the batch's copy keeps occ_deferred false: its draw() at the flush issues or fails the query; this call's
+        // return is not the draw's failure)
+        if (d.occ_pool) d.occ_deferred = true;
         auto& comps = fallback_computes();
         if (comps.size() < batch.size()) comps.resize(batch.size());
         std::swap(comps[batch.size() - 1], fallback_kept());
@@ -18121,6 +18139,7 @@ TLS_OBJECT(prog_fast_mru_tls, ProgFastMru)
 }
 
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
+    OccIssue occ_issue{s, d};   // (before every early return: a draw that never begins its query invalidates the run)
 #ifdef TRACY_ENABLE
     HT_SCOPE_DRAW("draw");
 #endif
