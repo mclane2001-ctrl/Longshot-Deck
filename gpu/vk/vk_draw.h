@@ -105,7 +105,10 @@ void mesh_conv_part_end();
 void mesh_conv_part_begin(VkCommandBuffer cmd);
 void mesh_conv_written(uint64_t gpu, uint64_t bytes);
 void mesh_conv_carry_stats(int64_t* out);
-void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n);
+/// (vk_replay.cpp) after_game_barrier: the game's barrier immediately before the call already orders earlier writes before
+/// the argument copies (pure native mesh skips its pre-copy full barrier then; compute fallback and task-fallback hybrids
+/// keep it).
+void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n, bool after_game_barrier = false);
 void mesh_conv_stats(int64_t out[7]);
 struct TurfActorSnapshot {
     float position[3]{};

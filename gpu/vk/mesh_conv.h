@@ -7,8 +7,9 @@
 //      with a full barrier (4 barriers, 3 of them drains, and a pass split a draw: the vegetation, ~39 draws a frame at the market)
 //   1  the ring filled with 1s once, when it is made: a draw's copy writes only its x words, so the fill and its barrier go;
 //      the copy sits between two full barriers, and the pass start right after the second is left out (full_barrier's dedupe)
-//   2  as 1, and at each barrier of the game's (already a full one, with the pass ended), the indirect mesh draws up to the next
-//      barrier are converted there at once, one full barrier after their copies: those draws no longer end their passes.
+//   2  as 1, and at each barrier of the game's (the pass ended), the indirect mesh draws up to the next barrier are converted
+//      there at once, one transfer->indirect barrier after their copies (full when RX_VK_FALLBACK_BARRIERS=0); a native mesh
+//      batch skips the pre-copy full barrier because the game's barrier already orders earlier writes before the copies.
 //      A draw the batch could not see (after an op that may write memory, a part's end) converts as in 1.
 //   3  as 2, and the batch goes on over the game's next barriers, over an op that writes a range it names itself (a counter's
 //      report, an event's signal, a buffer's copy or clear) clear of the arguments, and over a part's end: the arguments are

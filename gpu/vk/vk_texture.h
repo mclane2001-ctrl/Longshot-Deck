@@ -356,12 +356,18 @@ uint64_t texture_bytes();
 /// A full memory barrier (all commands, all accesses): what separates dependent work for now
 /// (why: its label in RX_VK_PASS_TIMING's barrier lines)
 void full_barrier(VkCommandBuffer cmd, const char* why = "barrier (other)");
-/// (RX_VK_FALLBACK_BARRIERS=0: off) Narrow stage/access memory barrier for mesh-fallback compute and indirect-mesh conversion.
+/// (RX_VK_FALLBACK_BARRIERS=0: off) Narrow stage/access memory barrier for mesh-fallback compute.
 /// When disabled, delegates to full_barrier(). Dedupes against an immediately preceding full_barrier on cmd without advancing
 /// last_barrier_epoch, so a subsequent full_barrier is never skipped.
 bool fallback_narrow_barriers_on();
+/// (RX_VK_FALLBACK_BARRIERS=0: off) Whether the conversion-specific transfer->indirect barrier is narrow. On by default for
+/// native mesh shaders and compute fallback, without turning on fallback_narrow_barriers_on()'s other callers.
+bool mesh_conv_narrow_barriers_on();
 void stage_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
                    VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access, const char* why = "barrier (stage)");
+/// Transfer-write -> indirect-command-read barrier after indirect-mesh argument copies. Uses full_barrier() when
+/// mesh_conv_narrow_barriers_on() is off (RX_VK_FALLBACK_BARRIERS=0).
+void mesh_conv_barrier(VkCommandBuffer cmd, const char* why = "barrier (after the indirect mesh draws' arguments)");
 int64_t stage_barriers_made();
 bool barrier_cmd_is(VkCommandBuffer cmd);
 uint64_t barrier_last_epoch();
@@ -389,8 +395,9 @@ struct DispatchArgsRead {
 /// The left-out dispatch barriers recorded after all, before work of the renderer's own, since the start
 int64_t dispatch_barriers_owed();
 /// Marks cmd clean for pass_start_barrier (clears other_work_since_barrier and syncs last_frag_epoch to work_epoch) after
-/// self-contained fallback/meshconv work that ran after a full_barrier and only wrote private buffers already synced by stage_barrier.
-void note_pass_start_clean(VkCommandBuffer cmd);
+/// self-contained fallback/meshconv work that only wrote private buffers already published by stage_barrier/mesh_conv_barrier.
+/// mesh_conv: the work is indirect-mesh argument conversion (allowed on native mesh shaders too unless RX_VK_FALLBACK_BARRIERS=0).
+void note_pass_start_clean(VkCommandBuffer cmd, bool mesh_conv = false);
 inline bool is_depth_texture(const Texture* t) {
     return t && (t->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 }

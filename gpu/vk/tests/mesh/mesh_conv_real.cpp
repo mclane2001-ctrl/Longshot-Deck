@@ -71,23 +71,32 @@ bool MeshFallbackCounters() { return false; }
 uint64_t MeshFallbackRecordsBytes() { return 128; }
 inline bool mesh_fallback_global_attributes = false;   // (the pool: off)
 }
-struct { bool mesh_shader = false; } dev;
+struct { bool mesh_shader = false, task_mesh_fallback = false; } dev;
 constexpr uint64_t kMeshRing = 4ull << 20;
 VkBuffer mesh_ring = 2, mesh_conv_buf = 0, fallback_draw_records = 0;
 uint64_t mesh_conv_off = 0, fallback_indirect_input = 0, fallback_payload_address = 0, fallback_records_address = 0;
 int mesh_mode = 2;
 std::atomic<bool> mesh_ring_filled{true};
 std::atomic<uint64_t> mesh_ring_pos{0};
+uint64_t mesh_ring_at = 0;
+std::mutex mesh_ring_mu;
 mesh_conv::Batch mesh_batch;
+bool mesh_batch_lost = true, mesh_batch_carried = false;
+std::vector<std::string> events;
+bool conversion_narrow = true;
 bool mesh_carried_holds(const mesh_conv::Entry&) { return true; }   // (no part's end here: every count holds)
-enum { kMcOne, kMcBatched, kMcStale, kMcFallback, kMcNoMesh, kMcCount };
+enum { kMcOne, kMcBatched, kMcStale, kMcFallback, kMcNoMesh, kMcBatches, kMcBatchItems, kMcCount };
 std::atomic<int64_t> st_mc[kMcCount];
 bool mesh_args_rewrite() { return false; }
 uint32_t mesh_count_word() { return 0; }
 int binds = 0;
 BufferRef gpu_buffer_bind(uint64_t, uint64_t, bool, bool = true) { return ++binds, BufferRef{1, 16}; }
 bool mesh_ring_slot(uint32_t, uint64_t* off, uint64_t* start) { *off = 48; *start = 48; return true; }
-void end_pass(VkCommandBuffer) {}
+bool mesh_ring_make() { return true; }
+bool mesh_conv_batching() { return true; }
+bool mesh_conv_narrow_barriers_on() { return conversion_narrow; }
+bool memory_part_copies(uint64_t, uint64_t, uint64_t*) { return false; }
+void end_pass(VkCommandBuffer) { events.push_back("end_pass"); }
 
 namespace perf_lines {
 enum class PassEnd : uint8_t { Unnamed, MeshArgs, MeshFallback };
@@ -169,11 +178,20 @@ struct GprofSpan { GprofSpan(VkCommandBuffer, const char*) {} };
 #define PROF_EXACT() ((void)0)
 struct StageBarrier { uint64_t src_stage, src_access, dst_stage, dst_access; std::string label; };
 std::vector<StageBarrier> stage_barriers;
-void full_barrier(VkCommandBuffer, const char* = nullptr) {}
+void full_barrier(VkCommandBuffer, const char* why = nullptr) { events.push_back(std::string("full:") + (why ? why : "")); }
 void stage_barrier(VkCommandBuffer, uint64_t ss, uint64_t sa, uint64_t ds, uint64_t da, const char* label = nullptr) {
     stage_barriers.push_back({ss, sa, ds, da, label ? label : ""});
 }
-void note_pass_start_clean(VkCommandBuffer) {}
+void mesh_conv_barrier(VkCommandBuffer, const char* why = nullptr) {
+    if (conversion_narrow) {
+        stage_barriers.push_back({VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, why ? why : ""});
+        events.push_back(std::string("conv:") + (why ? why : ""));
+    } else {
+        events.push_back(std::string("full:") + (why ? why : ""));
+    }
+}
+void note_pass_start_clean(VkCommandBuffer, bool mesh_conv = false) { events.push_back(mesh_conv ? "clean:meshconv" : "clean"); }
 struct FallbackSolo { bool narrow = false; };   // (RX_VK_FALLBACK_SOLO_NARROW: off here)
 FallbackSolo fallback_solo_reset(VkCommandBuffer, const Program&, const DrawArgs&, const FallbackBuffers&, bool) { return {}; }
 void fallback_solo_header(VkCommandBuffer, const FallbackSolo&) {}
@@ -188,6 +206,7 @@ VkBuffer copy_src = 0, copy_dst = 0, dispatch_buf = 0;
 uint64_t dispatch_off = 0;
 VkCommandBuffer copy_cmd = nullptr;   // (the command buffer the last copy was recorded into)
 void vkCmdCopyBuffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy* regions) {
+    events.push_back("copy");
     copy_cmd = cmd, copy_src = src; copy_dst = dst; copies.assign(regions, regions + n);
 }
 void vkCmdDispatchIndirect(VkCommandBuffer, VkBuffer b, uint64_t off) { dispatch_buf = b; dispatch_off = off; }
@@ -331,6 +350,141 @@ TEST_CASE("the fallback copies, publishes and dispatches the converted arguments
     CHECK((stage_barriers[2].dst_access & VK_ACCESS_2_UNIFORM_READ_BIT) != 0);
     CHECK((stage_barriers[2].dst_access & VK_ACCESS_2_SHADER_READ_BIT) != 0);
     CHECK((stage_barriers[2].dst_access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) != 0);
+}
+
+TEST_CASE("mesh conversion batches skip the pre-copy full barrier only after a game barrier on native mesh") {
+    VkCommandBuffer cmd = reinterpret_cast<VkCommandBuffer>(1);
+    const int ops[2] = {};
+    mesh_conv::Item items[2]{};
+    items[0].op = &ops[0];
+    items[0].indirect = 0x100;
+    items[0].max = 2;
+    items[0].stride = 8;
+    items[1].op = &ops[1];
+    items[1].indirect = 0x200;
+    items[1].max = 1;
+    items[1].stride = 8;
+    const auto reset = [&] {
+        events.clear();
+        copies.clear();
+        stage_barriers.clear();
+        mesh_ring_at = 0;
+        mesh_ring_pos = 0;
+        binds = 0;
+        mesh_batch.clear();
+        mesh_conv_buf = 0;
+        conversion_narrow = true;
+        dev.task_mesh_fallback = false;
+        for (auto& n : st_mc) n = 0;
+    };
+    const auto at = [&](const char* prefix) -> size_t {
+        const std::string p(prefix);
+        for (size_t i = 0; i < events.size(); i++)
+            if (events[i].rfind(p, 0) == 0) return i;
+        return std::string::npos;
+    };
+    const auto count = [&](const char* prefix) {
+        size_t n = 0;
+        for (const std::string& e : events)
+            if (e.rfind(prefix, 0) == 0) n++;
+        return n;
+    };
+
+    // Native mesh after the game's barrier: its barrier already orders earlier writes before the copies, so no pre-copy full
+    // barrier; one conversion-specific transfer->indirect barrier publishes the copies.
+    dev.mesh_shader = true;
+    reset();
+    mesh_conv_batch(cmd, items, 2, true);
+    const size_t copy1 = at("copy"), conv1 = at("conv:");
+    CHECK((copy1 != std::string::npos && conv1 != std::string::npos));
+    CHECK(copy1 < conv1);
+    CHECK(at("full:") == std::string::npos);
+    CHECK(!events.empty());
+    CHECK(events.back() == "clean:meshconv");
+    CHECK(mesh_batch.e.size() == 2);
+    CHECK(mesh_batch.cmd == cmd);
+    CHECK((st_mc[kMcBatches] == 1 && st_mc[kMcBatchItems] == 2));
+
+    // After-operation rescan path: no game barrier immediately before the batch, so the full pre-copy barrier stays.
+    reset();
+    mesh_conv_batch(cmd, items, 1, false);
+    const size_t full2 = at("full:"), copy2 = at("copy"), conv2 = at("conv:");
+    CHECK((full2 != std::string::npos && copy2 != std::string::npos && conv2 != std::string::npos));
+    CHECK(full2 < copy2);
+    CHECK(copy2 < conv2);
+
+    // Compute fallback keeps its existing barrier sequence: the full pre-copy barrier remains even after a game barrier.
+    dev.mesh_shader = false;
+    reset();
+    mesh_conv_batch(cmd, items, 1, true);
+    const size_t full3 = at("full:"), copy3 = at("copy"), conv3 = at("conv:");
+    CHECK((full3 != std::string::npos && copy3 != std::string::npos && conv3 != std::string::npos));
+    CHECK(full3 < copy3);
+    CHECK(copy3 < conv3);
+
+    // Native mesh with task+mesh compute fallback (hybrid): task-fallback draws share this path, so keep the full pre-copy
+    // barrier as well.
+    dev.mesh_shader = true;
+    reset();
+    dev.task_mesh_fallback = true;
+    mesh_conv_batch(cmd, items, 1, true);
+    const size_t full_hybrid = at("full:"), copy_hybrid = at("copy"), conv_hybrid = at("conv:");
+    CHECK((full_hybrid != std::string::npos && copy_hybrid != std::string::npos && conv_hybrid != std::string::npos));
+    CHECK(full_hybrid < copy_hybrid);
+    CHECK(copy_hybrid < conv_hybrid);
+    dev.task_mesh_fallback = false;
+
+    // RX_VK_FALLBACK_BARRIERS=0 on native mesh: both the pre-copy and post-copy barriers are full barriers.
+    dev.mesh_shader = true;
+    reset();
+    conversion_narrow = false;
+    mesh_conv_batch(cmd, items, 1, true);
+    CHECK(count("full:") == 2);
+    const size_t full_pre = at("full:"), copy4 = at("copy");
+    size_t full_post = std::string::npos;
+    for (size_t i = 0; i < events.size(); i++)
+        if (events[i].rfind("full:", 0) == 0) full_post = i;
+    CHECK((full_pre != std::string::npos && copy4 != std::string::npos && full_post != std::string::npos));
+    CHECK(full_pre < copy4);
+    CHECK(copy4 < full_post);
+    CHECK(at("conv:") == std::string::npos);
+
+    dev.mesh_shader = false;
+    conversion_narrow = true;
+}
+
+TEST_CASE("standalone indirect mesh conversion keeps its full pre-copy barrier") {
+    VkCommandBuffer cmd = reinterpret_cast<VkCommandBuffer>(1);
+    DrawArgs d;
+    Program p;
+    descriptors.prog = &p;
+    dev.mesh_shader = true;
+    conversion_narrow = true;
+    events.clear();
+    stage_barriers.clear();
+    copies.clear();
+    binds = 0;
+    mesh_batch.clear();
+    mesh_conv_buf = 0;
+    CHECK((mesh_indirect_convert(cmd, d)));
+    const auto at = [&](const char* prefix) -> size_t {
+        const std::string want(prefix);
+        for (size_t i = 0; i < events.size(); i++)
+            if (events[i].rfind(want, 0) == 0) return i;
+        return std::string::npos;
+    };
+    const size_t full = at("full:"), copy = at("copy"), conv = at("conv:");
+    CHECK((full != std::string::npos && copy != std::string::npos && conv != std::string::npos));
+    CHECK(full < copy);
+    CHECK(copy < conv);
+    REQUIRE(!stage_barriers.empty());
+    CHECK((stage_barriers.back().src_stage & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) != 0);
+    CHECK((stage_barriers.back().src_access & VK_ACCESS_2_TRANSFER_WRITE_BIT) != 0);
+    CHECK((stage_barriers.back().dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) != 0);
+    CHECK((stage_barriers.back().dst_access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) != 0);
+    CHECK(events.back() == "clean:meshconv");
+    dev.mesh_shader = false;
+    conversion_narrow = true;
 }
 
 TEST_CASE("fallback_batch_flush covers prior fragment SSBO writes and publishes task writes to mesh uniform reads") {

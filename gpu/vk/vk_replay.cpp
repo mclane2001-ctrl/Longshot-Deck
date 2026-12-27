@@ -2802,11 +2802,11 @@ std::atomic<int64_t> st_mc_stops[mesh_conv::kStops];
 std::atomic<int64_t> st_mc_stop_ops[64];
 thread_local const uint8_t *mesh_scan_from = nullptr, *mesh_scan_to = nullptr;   // (RX_VK_MESH_CONV=3: the stretch the last scan walked)
 thread_local const uint8_t* mesh_rescan_at = nullptr;   // (the op the last scan ended at, with mesh draws after it: replay())
-/// Right after a barrier of the game's (the pass ended, a full barrier recorded), or right after the op that ended the scan
-/// before with indirect mesh draws after it (a counter's report, an event's wait, a dispatch, a copy: replay() once the op is
-/// recorded): the indirect mesh draws from next up to the next barrier, the first op that may write buffer memory or the
-/// stream's end, converted here at once (vk_draw.cpp mesh_conv_batch: after a full barrier, which leaves out itself after the
-/// game's)
+/// Right after a barrier of the game's (the pass ended; the game's barrier orders earlier writes before transfers), or right
+/// after the op that ended the scan before with indirect mesh draws after it (a counter's report, an event's wait, a dispatch,
+/// a copy: replay() once the op is recorded): the indirect mesh draws from next up to the next barrier, the first op that may
+/// write buffer memory or the stream's end, converted here at once (vk_draw.cpp mesh_conv_batch: its full pre-copy barrier is
+/// kept except on native mesh right after the game's barrier, which already guarantees that ordering)
 /// (split_part) What the uniform updates a part's end is about to write will write, told to the plants' batch
 /// (RX_VK_MESH_CONV=3): a count it copied before these bytes change is converted at its draw again
 void ub_tell_mesh_batch() {
@@ -2826,7 +2826,7 @@ void mesh_conv_at_barrier(VkCommandBuffer cmd, const uint8_t* next, const uint8_
     // (a barrier inside the stretch the last scan walked: its draws have their slots)
     if (over && !after_op && mesh_scan_from && next > mesh_scan_from && next <= mesh_scan_to && !mesh_conv_batch_lost()) return;
     mesh_rescan_at = mesh_scan_from = mesh_scan_to = nullptr;
-    if (!mesh_conv_batching()) return mesh_conv_batch(cmd, nullptr, 0);
+    if (!mesh_conv_batching()) return mesh_conv_batch(cmd, nullptr, 0, !after_op);
     // (records no GPU write to buffer memory in stream order: state, binds, draws (one whose program writes memory drops the
     // batch as it is drawn: vk_draw.cpp), attachment clears (images), uniform updates (kept in the replay's list, written to
     // memory at the recording's end), counters' resets, render conditions (read on the CPU))
@@ -2861,7 +2861,7 @@ void mesh_conv_at_barrier(VkCommandBuffer cmd, const uint8_t* next, const uint8_
     // (an op that may write memory ended it: scanned again once the op is recorded, from the op after it. Each op of the
     // stretch is walked once, however many such ops it has: the occlusion pass's counter reports, ~200 a frame)
     if (why == mesh_conv::kStopOp) mesh_rescan_at = at, cut_by = stop_op;
-    mesh_conv_batch(cmd, items.data(), items.size());
+    mesh_conv_batch(cmd, items.data(), items.size(), !after_op);
 }
 
 /// (longshot) A released program (nvnProgramSetShaders, nvnProgramFinalize) whose code the replay may read again: a bind's copy
@@ -3659,7 +3659,8 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             if (early_split_pending && part_work >= early_gap) early_split(cmd);
         }
         // (RX_VK_MESH_CONV=2: the op that ended the last scan, with indirect mesh draws after it before the next barrier, is
-        // recorded, and the part's end if any: those draws converted here at once, after a full barrier of their own)
+        // recorded, and the part's end if any: those draws converted here at once, after a full barrier of their own (no game
+        // barrier is immediately before them))
         if (p == mesh_rescan_at) mesh_conv_at_barrier(cmd, p + h.size, end, true);
         p += h.size;
     }

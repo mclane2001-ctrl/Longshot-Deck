@@ -14211,13 +14211,12 @@ bool mesh_indirect_convert(VkCommandBuffer cmd, const DrawArgs& d) {
     };
     if (mode >= 1 && mesh_ring_filled.load(std::memory_order_acquire)) {
         // (y and z are 1 already: the copy alone, ordered after what wrote the counts by a full barrier and before the draw's
-        // indirect read by a narrow transfer->draw_indirect barrier; pass_start_barrier is clean because only mesh_ring changed)
+        // indirect read by the conversion-specific transfer->indirect barrier (narrow on native mesh unless =0);
+        // pass_start_barrier is clean because only mesh_ring changed)
         full_barrier(cmd, "barrier (before an indirect mesh draw's arguments)");
         copy_arguments();
-        stage_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-                      "barrier (after an indirect mesh draw's arguments)");
-        note_pass_start_clean(cmd);
+        mesh_conv_barrier(cmd, "barrier (after an indirect mesh draw's arguments)");
+        note_pass_start_clean(cmd, true);
     } else {
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -14304,10 +14303,13 @@ void mesh_conv_written(uint64_t gpu, uint64_t bytes) {
 void mesh_conv_carry_stats(int64_t* out) {
     for (int i = 0; i < 2; i++) out[i] = st_mesh_carry[i].exchange(0, std::memory_order_relaxed);
 }
-/// (vk_replay.cpp, right after a barrier of the game's: the pass ended, a full barrier recorded) The indirect mesh draws up to
-/// the next barrier converted here at once (mesh_conv.h scan found them): their copies, then one full barrier. draw() takes
-/// each one's slot; any it cannot (mesh_batch.take) converts as before. With none, the last batch is let go
-void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n) {
+/// (vk_replay.cpp, right after a barrier of the game's: the pass ended, a barrier recorded) The indirect mesh draws up to
+/// the next barrier converted here at once (mesh_conv.h scan found them): their copies, then one transfer->indirect barrier.
+/// after_game_barrier: the game's barrier already orders earlier writes before the copies, so pure native mesh shaders skip
+/// the pre-copy full barrier (compute fallback and task-fallback hybrids keep it; an after-op rescan or any caller without
+/// that guarantee has after_game_barrier false and keeps the full barrier). draw() takes each one's slot; any it cannot
+/// (mesh_batch.take) converts as before. With none, the last batch is let go
+void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n, bool after_game_barrier) {
     mesh_batch.clear();
     mesh_batch_lost = false;
     mesh_batch_carried = false;
@@ -14328,7 +14330,7 @@ void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n
     };
     thread_local std::vector<Copy> copies;
     copies.clear();
-    for (size_t i = 0; i < n; i++) {   // (bound first: a binding's own work, if it records any, is ordered by the barrier below)
+    for (size_t i = 0; i < n; i++) {   // (bound first: gpu_buffer_bind takes no command buffer; its upload work is ordered on the upload command buffer)
         const uint32_t k = (uint32_t)std::clamp(items[i].max, 1, (int)mesh_conv::kMaxRecords);
         const uint32_t stride = items[i].stride > 0 ? (uint32_t)items[i].stride : 8;
         const uint64_t bytes = (uint64_t)(k - 1) * stride + 4 * (word + 1);
@@ -14343,7 +14345,11 @@ void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n
     }
     end_pass(cmd);   // (ended by the game's barrier already)
     GprofSpan gp(cmd, "meshconv batch (the indirect mesh draws' arguments after a barrier of the game's, with its barrier)");
-    full_barrier(cmd, "barrier (before the indirect mesh draws' arguments)");   // (left out: the game's is right before it)
+    // (after the game's barrier on pure native mesh shaders, that barrier already orders earlier writes before these transfer
+    // reads; compute fallback and task-fallback hybrids keep their existing full barrier here, as does any caller without the
+    // game-barrier guarantee)
+    if (!after_game_barrier || !dev.mesh_shader || dev.task_mesh_fallback || !mesh_conv_narrow_barriers_on())
+        full_barrier(cmd, "barrier (before the indirect mesh draws' arguments)");
     thread_local std::vector<VkBufferCopy> regions;
     for (const Copy& c : copies) {
         regions.resize(c.n);
@@ -14354,10 +14360,8 @@ void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n
         memory_part_copies(c.gpu, c.bytes, &mirror);
         mesh_batch.e.push_back({c.op, c.off, c.start, c.gpu, c.gpu + c.bytes, mirror});
     }
-    stage_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-                  "barrier (after the indirect mesh draws' arguments)");
-    note_pass_start_clean(cmd);
+    mesh_conv_barrier(cmd, "barrier (after the indirect mesh draws' arguments)");
+    note_pass_start_clean(cmd, true);
     mesh_batch.cmd = cmd;
     st_mc[kMcBatches].fetch_add(1, std::memory_order_relaxed);
     st_mc[kMcBatchItems].fetch_add((int64_t)copies.size(), std::memory_order_relaxed);

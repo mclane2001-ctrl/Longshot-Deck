@@ -9,8 +9,23 @@ between = ["    static constexpr uint32_t pass_ops[] = {", "    thread_local std
 [mesh_conv_real]
 source = "gpu/vk/vk_draw.cpp"
 parts = [{block = "bool mesh_indirect_convert(VkCommandBuffer cmd, const DrawArgs& d) {"},
+         {block = "void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n, bool after_game_barrier) {"},
          {block = "bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {"},
          {block = "void fallback_batch_flush(VkCommandBuffer cmd) {"}]
+
+# (the conversion-specific transfer->indirect barrier and its pass-start clean note, vk_texture.cpp)
+[mesh_conv_barrier]
+source = "gpu/vk/vk_texture.cpp"
+parts = [{block = "bool mesh_conv_narrow_barriers_on() {"},
+         {block = "void narrow_barrier_emit(VkCommandBuffer cmd,"},
+         {block = "void note_pass_start_clean(VkCommandBuffer cmd, bool mesh_conv) {"},
+         {block = "void stage_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage,"},
+         {block = "void mesh_conv_barrier(VkCommandBuffer cmd, const char* why) {"}]
+
+[[mesh_conv_real.mutant]]
+name = "after-game-barrier batch keeps its pre-copy full barrier on native mesh"
+replace = [["if (!after_game_barrier || !dev.mesh_shader || dev.task_mesh_fallback || !mesh_conv_narrow_barriers_on())\n        full_barrier(cmd, \"barrier (before the indirect mesh draws' arguments)\");",
+            "full_barrier(cmd, \"barrier (before the indirect mesh draws' arguments)\");"]]
 
 [[mesh_conv_real.mutant]]
 name = "task-to-mesh barrier omits uniform read"

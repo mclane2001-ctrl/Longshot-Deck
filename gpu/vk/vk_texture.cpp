@@ -5461,36 +5461,23 @@ bool texture_uploads_recorded() {
 
 bool fallback_narrow_barriers_on() {
     static const bool on = [] {
-        // (on only for GPUs without mesh shaders, all of whose mesh draws take the fallback: a GPU with them keeps main's full
-        // barriers in the indirect-mesh conversion, about 21 more barrier commands a frame otherwise on an RTX 3090)
+        // (on only for GPUs without mesh shaders, all of whose mesh draws take the fallback: a GPU with them keeps full barriers
+        // for stage_barrier's other callers, about 21 more barrier commands a frame otherwise on an RTX 3090. Indirect-mesh
+        // conversion has its own mesh_conv_barrier, narrow on both unless RX_VK_FALLBACK_BARRIERS=0)
         const char* e = getenv("RX_VK_FALLBACK_BARRIERS");
         return e ? atoi(e) != 0 : !dev.mesh_shader;
     }();
     return on;
 }
+bool mesh_conv_narrow_barriers_on() {
+    // (on for native mesh shaders and compute fallback alike, unless explicitly off: independent of fallback_narrow_barriers_on)
+    const char* e = getenv("RX_VK_FALLBACK_BARRIERS");
+    return e ? atoi(e) != 0 : true;
+}
 namespace {
 std::atomic<int64_t> st_stage_barriers{0};
-} // namespace
-int64_t stage_barriers_made() { return st_stage_barriers.load(std::memory_order_relaxed); }
-bool barrier_cmd_is(VkCommandBuffer cmd) { return cmd == last_barrier_cmd; }
-uint64_t barrier_last_epoch() { return last_barrier_epoch; }
-bool barrier_or_frag_clean(VkCommandBuffer cmd) {
-    return (cmd == last_barrier_cmd && work_epoch == last_barrier_epoch) ||
-           (cmd == last_frag_cmd && work_epoch == last_frag_epoch);
-}
-void note_pass_start_clean(VkCommandBuffer cmd) {
-    if (!fallback_narrow_barriers_on()) return;
-    if (cmd != last_barrier_cmd) return;
-    other_work_since_barrier = false;
-    last_frag_cmd = cmd;
-    last_frag_epoch = work_epoch;
-}
-void stage_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-                   VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access, const char* why) {
-    if (!fallback_narrow_barriers_on()) {
-        full_barrier(cmd, why ? why : "barrier (other)");
-        return;
-    }
+void narrow_barrier_emit(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                         VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access, const char* why) {
     static const bool dedupe_off = env_on("RX_VK_BARRIER_DEDUPE_OFF");
     if (!dedupe_off && cmd == last_barrier_cmd && work_epoch == last_barrier_epoch) {
         st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);
@@ -5507,6 +5494,37 @@ void stage_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage, VkAcces
     d.memoryBarrierCount = 1;
     d.pMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cmd, &d);
+}
+} // namespace
+int64_t stage_barriers_made() { return st_stage_barriers.load(std::memory_order_relaxed); }
+bool barrier_cmd_is(VkCommandBuffer cmd) { return cmd == last_barrier_cmd; }
+uint64_t barrier_last_epoch() { return last_barrier_epoch; }
+bool barrier_or_frag_clean(VkCommandBuffer cmd) {
+    return (cmd == last_barrier_cmd && work_epoch == last_barrier_epoch) ||
+           (cmd == last_frag_cmd && work_epoch == last_frag_epoch);
+}
+void note_pass_start_clean(VkCommandBuffer cmd, bool mesh_conv) {
+    if (!fallback_narrow_barriers_on() && !(mesh_conv && mesh_conv_narrow_barriers_on())) return;
+    if (cmd != last_barrier_cmd) return;
+    other_work_since_barrier = false;
+    last_frag_cmd = cmd;
+    last_frag_epoch = work_epoch;
+}
+void stage_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                   VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access, const char* why) {
+    if (!fallback_narrow_barriers_on()) {
+        full_barrier(cmd, why ? why : "barrier (other)");
+        return;
+    }
+    narrow_barrier_emit(cmd, src_stage, src_access, dst_stage, dst_access, why);
+}
+void mesh_conv_barrier(VkCommandBuffer cmd, const char* why) {
+    if (!mesh_conv_narrow_barriers_on()) {
+        full_barrier(cmd, why ? why : "barrier (other)");
+        return;
+    }
+    narrow_barrier_emit(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, why);
 }
 
 void texture_transition_layout(VkCommandBuffer cmd, Texture* tex, VkImageLayout target, bool discard) {

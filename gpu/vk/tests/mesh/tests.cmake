@@ -7,6 +7,7 @@ ls_test(mesh_conv SOURCES mesh_conv.cpp CUTS mesh_pass_ops INCLUDES "${REPO}/gpu
         "a report's type taken for its address" "a part's end's uniform updates not told to the batch"
         "what a buffer copy reads taken for what it writes")
 ls_test(mesh_conv_real SOURCES mesh_conv_real.cpp CUTS mesh_conv_real mesh_conv_needed mesh_conv_at_draw FLAGS -Wno-missing-field-initializers WARN)
+ls_test(mesh_conv_barrier SOURCES mesh_conv_barrier.cpp CUTS mesh_conv_barrier FLAGS -Wno-missing-field-initializers WARN)
 ls_test(mesh_dynamic_state SOURCES mesh_dynamic_state.cpp CUTS u8_restart mesh_dyn_macro mesh_dyn_state mesh_dyn_commands mesh_dyn_snapshot FLAGS -O2)
 ls_test(mesh_log_counters SOURCES mesh_log_counters.cpp CUTS mesh_log_stages mesh_log_args
         FLAGS -Wno-unused-function -Wno-unused-parameter WARN)
