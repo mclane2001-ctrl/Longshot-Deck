@@ -72,10 +72,8 @@ struct DrawArgs {
     VkQueryPool occ_pool = VK_NULL_HANDLE;
     uint32_t occ_query = 0;
     uint64_t occ_number = 0;            // (its number in the shared counter: a deferred batch's query)
-    bool occ_join = false;              // (the run's open query is already begun by the draw before)
     mutable bool occ_issued = false;    // (the query began; else a return marks the run unknown)
     mutable bool occ_deferred = false;  // (a fallback batch holds the draw; its query comes at the flush)
-    mutable bool occ_keep = false;      // (a successful draw leaves its query open for the next draw to join)
     NvnState* occ_origin = nullptr;     // (the state whose run took the query)
     // (longshot) its op in the stream (a mesh draw's: RX_VK_MESH_CONV=2 finds its arguments converted at the barrier before it)
     const void* op = nullptr;
@@ -83,8 +81,6 @@ struct DrawArgs {
 
 /// A recording starts (its slot's descriptor pool and upload stream are reset); value: the timeline value it signals
 void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value);
-/// (longshot) Ends any open batched occlusion query (a replay scope boundary: report, reset, state copy, recording end)
-void occ_live_close();
 /// Publish CPU writes from this slot's used streams before its commands reach the GPU.
 void draw_flush_recording(int slot);
 /// The recording's stream still holds [at, at + n) in the mapping at base (a reset starts used over)

@@ -292,7 +292,7 @@ block = "struct OccRun {"
 
 [part_walk]
 source = "gpu/vk/vk_replay.cpp"
-parts = [{block = "OccRun occ_close(NvnState& s, bool samples_passed, bool plan = false) {"}, {block = "bool occ_all() {"}, {block = "void occ_take(NvnState& s, DrawArgs& da"},
+parts = [{block = "OccRun occ_close(NvnState& s, bool samples_passed) {"}, {block = "bool occ_all() {"}, {block = "void occ_take(NvnState& s, DrawArgs& da"},
          {between = ["template <bool kReal, class Gens, class Cond>", "\n// ---- the part plan (RX_VK_PART_PLAN): a walk"]},
          {between = ["struct PlanCut {", "/// (longshot) An operation's guest buffers, before it binds"]},
          {between = ["/// (RX_VK_FALLBACK_OVERLAP, fallback_overlap.h) The ops", "\nvoid replay(VkCommandBuffer& cmd"]},
@@ -592,26 +592,6 @@ name = "stage5: draw count is not kept for the diagnostic"
 replace = [["    if (log_on) occ_st.draws++;", "    (void)log_on;"]]
 
 [[occ_ring.mutant]]
-name = "stage5: the report leaves the batch query open"
-replace = [["    if (!plan) occ_live_close();\n    s.occ_draws = 0, s.occ_batch = false;", "    s.occ_draws = 0, s.occ_batch = false;"]]
-
-[[occ_ring.mutant]]
-name = "stage5: a reset leaves the batch query open"
-replace = [["    if (!plan) occ_live_close();\n    if (!plan && s.occ_on && s.occ_next > s.occ_first)", "    if (!plan && s.occ_on && s.occ_next > s.occ_first)"]]
-
-[[occ_ring.mutant]]
-name = "stage5: a command buffer begin leaves the batch query open"
-replace = [["void occ_begin_buffer(NvnState& s, uint64_t value, uint64_t oldest_open) {\n    occ_live_close();\n", "void occ_begin_buffer(NvnState& s, uint64_t value, uint64_t oldest_open) {\n"]]
-
-[[occ_ring.mutant]]
-name = "stage5: a command buffer end leaves the batch query open"
-replace = [["void occ_end_buffer(NvnState& s) {\n    occ_live_close();\n", "void occ_end_buffer(NvnState& s) {\n"]]
-
-[[occ_ring.mutant]]
-name = "stage5: a queue state copy leaves the batch query open"
-replace = [["void occ_state_copied(NvnState& s) {\n    occ_live_close();\n", "void occ_state_copied(NvnState& s) {\n"]]
-
-[[occ_ring.mutant]]
 name = "stage6: the report count is not kept for the diagnostic"
 replace = [["    if (run.samples && occ_log_on()) occ_st.reports++;", "    if (run.samples) {}"]]
 
@@ -626,54 +606,6 @@ replace = [["            if (over_run) occ_st.doom_run++;", "            if (ove
 [[occ_ring.mutant]]
 name = "stage6: ring-limit-doomed runs are not counted"
 replace = [["            else if (over_limit) occ_st.doom_limit++;", "            else if (over_limit) {}"]]
-
-[[occ_ring.mutant]]
-name = "stage5: consecutive draws never join the open batch query"
-replace = [["    const bool join = !da.mesh && s.occ_batch && s.occ_next > s.occ_first;", "    const bool join = false;"]]
-
-[[occ_ring.mutant]]
-name = "stage5: a mesh draw joins the open batch query"
-replace = [["    const bool join = !da.mesh && s.occ_batch && s.occ_next > s.occ_first;", "    const bool join = s.occ_batch && s.occ_next > s.occ_first;"]]
-
-[[occ_ring.mutant]]
-name = "stage5: the ring limit stops a draw joining its open query"
-replace = [["    const bool over_limit = !join && !over_run && s.occ_next >= s.occ_limit;", "    const bool over_limit = !over_run && s.occ_next >= s.occ_limit;"]]
-
-[[occ_ring.mutant]]
-name = "stage5: the 256-draw limit counts queries instead of draws"
-replace = [["    const bool over_run = s.occ_draws >= kOccRun;", "    const bool over_run = s.occ_next - s.occ_first >= kOccRun;"]]
-
-[[occ_ring.mutant]]
-name = "stage6: a doomed run still allocates queries"
-replace = [["    if (s.occ_overflow) return;   // (its count unknown already: no more queries for it)\n", ""]]
-
-[[occ_ring.mutant]]
-name = "stage6: a doomed report still enters pending"
-replace = [["        if (run.counted && !flag_written)\n            occ_pending_push({addr, ts, run.first, run.n, value, rec_part_next, run.color, seq});\n        else\n            occ_retire(run.first, run.n, value);   // (a doomed run's report stays visible: no pending entry or read)", "        occ_pending_push({addr, ts, run.first, run.n, value, rec_part_next, run.color, seq});"]]
-
-[[occ_ring.mutant]]
-name = "stage6: a report with only its flag written is read as a count"
-replace = [["        if (run.counted && !flag_written)", "        if (run.counted)"]]
-
-[[occ_ring.mutant]]
-name = "stage6: a doomed report is not retired"
-replace = [["        else\n            occ_retire(run.first, run.n, value);   // (a doomed run's report stays visible: no pending entry or read)", "        else {}"]]
-
-[[occ_ring.mutant]]
-name = "stage6: a reset with no report leaves its queries pending"
-replace = [["    if (!plan && s.occ_on && s.occ_next > s.occ_first)\n        occ_retire(s.occ_first, s.occ_next - s.occ_first, value);", "    if (!plan && s.occ_on && s.occ_next > s.occ_first)\n        occ_pending_push({0, 0, s.occ_first, s.occ_next - s.occ_first, value, rec_part_next});"]]
-
-[[occ_ring.mutant]]
-name = "stage6: a queue split leaves its open run pending"
-replace = [["            if (s.occ_next > s.occ_first)\n                occ_retire(s.occ_first, s.occ_next - s.occ_first, value);", "            if (s.occ_next > s.occ_first)\n                occ_pending_push({0, 0, s.occ_first, s.occ_next - s.occ_first, value, rec_part_next});"]]
-
-[[occ_ring.mutant]]
-name = "stage6: retirement ignores the submission value order"
-replace = [["    occ_freeing_push({first, n, std::max(value, occ_freeing.empty() ? 0 : occ_freeing.back().value)});", "    occ_freeing_push({first, n, value});"]]
-
-[[occ_ring.mutant]]
-name = "stage6: retired queries lose their submission wait"
-replace = [["    occ_freeing_push({first, n, std::max(value, occ_freeing.empty() ? 0 : occ_freeing.back().value)});", "    occ_freeing_push({first, n, 0});"]]
 
 [occ_guard]
 source = "gpu/vk/vk_draw.cpp"
@@ -694,26 +626,6 @@ replace = [["        if (!d.occ_pool || d.occ_issued || d.occ_deferred) return;"
 [[occ_guard.mutant]]
 name = "stage2: a successful draw is treated as failed"
 replace = [["        if (!d.occ_pool || d.occ_issued || d.occ_deferred) return;", "        if (!d.occ_pool || d.occ_deferred) return;"]]
-
-[[occ_guard.mutant]]
-name = "stage5: a joined draw begins its own query"
-replace = [["        if (joined) {\n            if (occ_live.open && occ_live.cmd == cmd && occ_live.pool == pool && occ_live.q == q) {", "        if (false) {\n            if (occ_live.open && occ_live.cmd == cmd && occ_live.pool == pool && occ_live.q == q) {"]]
-
-[[occ_guard.mutant]]
-name = "stage5: a kept batch query is closed at the draw's end"
-replace = [["        if (begun) {\n            if (keep && state) {", "        if (begun) {\n            if (false && state) {"]]
-
-[[occ_guard.mutant]]
-name = "stage5: a joined draw always keeps its query open"
-replace = [["        if (begun) {\n            if (keep && state) {", "        if (begun) {\n            if (state) {"]]
-
-[[occ_guard.mutant]]
-name = "stage5: ending a live batch leaves the state's batch flag set"
-replace = [["    if (occ_live.state) occ_live.state->occ_batch = false;\n    occ_live = {};", "    occ_live = {};"]]
-
-[[occ_guard.mutant]]
-name = "stage5: ending a draw's query does not end the live batch"
-replace = [["    void end() {\n        if (!begun) return;\n        occ_live_end();\n        begun = false, joined = false, pool = VK_NULL_HANDLE;\n    }", "    void end() {\n        if (!begun) return;\n        begun = false, joined = false, pool = VK_NULL_HANDLE;\n    }"]]
 
 [occ_batch]
 source = "gpu/vk/vk_draw.cpp"
