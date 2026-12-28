@@ -826,6 +826,16 @@ struct DevicePolicy {
     // RX_VK_BC_LEVELS mip grouping. Unchecked drivers (AMDVLK, Intel's, NVK and the rest) stay at one layer a run.
     // RX_VK_BC_SMALL_LAYERS (1-8, read at the site; set, it replaces this). Read (vk_texture.cpp bc_small_layers)
     bool bc_small_runs = false;
+    // Load-time lossless SPIR-V passes before vkCreateShaderModule (spirv_subg_elim, spirv_lds_scalar,
+    // spirv_fog_raymarch/sentinel, spirv_misc_gpu_opt): default on for Linux Mesa RADV (measured +3.0% to +6.3% on
+    // Steam Deck LCD and +1.6% to +2.4% on RX 580), off on NVIDIA and unmeasured drivers. Read (vk_draw.cpp)
+    bool spirv_load_passes = false;
+    // Load-time 64-bit guest page-table walk coalescing minimum eliminated walks (spirv_page_coalesce.h): 0 off, 1 all,
+    // 4 default on Linux Mesa RADV. Off elsewhere. Read (vk_draw.cpp)
+    uint32_t spirv_page_coalesce = 0u;
+    // Froxel GI probe SPIR-V optimization mode (spirv_froxel_gi_opt.h): 0 off, 1 bit-exact 4 KB page cache. Default 1 on
+    // Linux Mesa RADV, 0 elsewhere. Read (vk_draw.cpp)
+    int froxel_gi_opt = 0;
 
     // ---- sizes ----
     // The hardware half of the smaller top levels (policy_rule::small_vram_textures); the site adds Minimum's settings.
@@ -1022,6 +1032,9 @@ inline DevicePolicy device_policy(const DeviceFacts& f) {
     p.pcache_small_pc = !f.windows && f.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
                         pcache_load::no_room((uint32_t)(f.ram >> 20), pcache_load::kFileMb);
     p.bc_small_runs = f.radv() || f.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY || f.amd_win();
+    p.spirv_load_passes = f.radv();
+    p.spirv_page_coalesce = f.radv() ? 4u : 0u;
+    p.froxel_gi_opt = f.radv() ? 1 : 0;
 
     // sizes
     p.small_vram_textures = small_vram_textures(allowed, integrated, f.ram);
@@ -1336,6 +1349,8 @@ template <class Line> void device_policy_log(const DevicePolicy& p, const Device
               p.set(Sw::replay_queue_priority) ? "*" : "");
         l.flag("pcache_small_pc", p.pcache_small_pc);
         l.flag("bc_small_runs", p.bc_small_runs);
+        l.flag("spirv_load_passes", p.spirv_load_passes);
+        l.add(" spirv_page_coalesce=%u froxel_gi=%d", (unsigned)p.spirv_page_coalesce, p.froxel_gi_opt);
         line(l.text);
     }
     {

@@ -245,5 +245,10 @@ VkResult texture_compute_pipeline(const VkComputePipelineCreateInfo& ci, VkPipel
 /// when making one faulted (vk_shader.cpp make_module)
 bool driver_faulted_program(uint64_t key);
 void driver_faulted_module(uint64_t key);
+/// Combined tag XORed into pipeline-side cache stamps for active pre-vkCreateShaderModule SPIR-V rewrite passes
+/// without invalidating longshot_programs.bin
+uint64_t spirv_module_ids_tag();
+uint64_t pipeline_cache_stamp();
+bool pipeline_cache_stamp_ok(uint64_t stamp);
 
 } // namespace mkwvk
