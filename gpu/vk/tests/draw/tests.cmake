@@ -19,6 +19,9 @@ ls_test(sun_jitter_bias SOURCES sun_jitter_bias.cpp NO_DOCTEST CUTS sun_fns tie_
         NEEDS vulkan_headers FLAGS -Wno-unused-variable -Wno-unused-parameter -Wno-unused-function WARN)
 ls_test(render_skip SOURCES render_skip.cpp)
 ls_test(mask_history_retire SOURCES mask_history_retire.cpp CUTS mask_retire)
+# (descriptor reuse: bank-based masks over Shader::Info descriptor lists and handle programs)
+ls_test(desc_reuse SOURCES desc_reuse.cpp CUTS desc_reuse_header
+        INCLUDES "${REPO}/gpu/vk/compat" "${REPO}/gpu/compat" "${REPO}/gpu/vk/eden" WARN)
 ls_test(mesh_args_cleanup SOURCES mesh_args_cleanup.cpp NO_DOCTEST CUTS mesh_args FLAGS -O0 WARN)
 ls_test(mesh_first_push SOURCES mesh_first_push.cpp NO_DOCTEST CUTS mesh_first_push FLAGS -Wno-missing-field-initializers WARN)
 ls_test(history_guard SOURCES history_guard.cpp CUTS history_guard FLAGS -Wall -Wextra)

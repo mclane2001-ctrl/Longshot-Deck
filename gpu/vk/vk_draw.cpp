@@ -59,6 +59,7 @@
 #include "../../host/hos_tracy.h"   // (LONGSHOT_TRACY: the profiler's zones; nothing in any other build)
 #endif
 #include "draw_key.h"     // (the draw path's questions answered from their arguments alone: pipe_same, dyn_same, ...)
+#include "desc_reuse.h"   // (bank-based descriptor reuse masks: desc_stages_record/match, program_ubo_delta_safe)
 #include "page_table_census.h"
 #include "flat_map.h"
 #include "settings/options.h"          // (opts.anisotropy: the Anisotropic filtering row; resolution_scale)
@@ -7184,6 +7185,13 @@ bool program_ubo_delta_safe(const Program& p) {
             ok = false;
             break;
         }
+        // (a handle, storage table address or stage 6/7 c0 pointer-table read is not a direct uniform buffer:
+        // update_ubo_descriptors cannot refresh it from a uniform update)
+        const desc_reuse::StageMasks masks = desc_reuse::stage_masks(st.nvn_stage, info);
+        if (masks.indirect_ubo || (masks.bind & (uint8_t)((1u << 6) | (1u << 7)))) {
+            ok = false;
+            break;
+        }
     }
     p.ubo_delta_safe.store(ok ? 1 : 0, std::memory_order_relaxed);
     return ok;
@@ -9100,6 +9108,7 @@ struct DescBound {
     uint64_t build_id = 0;
     uint64_t tex_gen[8]{}, ssbo_gen[8]{}, ubo_gen[8]{};
     uint8_t stage_mask = 0;
+    desc_reuse::StageMasks stage_masks{};
     bool depth_sampled = false;   // (a depth texture pushed in its read-only layout: desc_carry pushes GENERAL, so none is carried)
     // (Descriptor reuse: the versions of the slots the last build resolved, the samplers' generation it saw, and whether it
     // sampled an unregistered slot; the same draw keeps its descriptors while none of those moved)
@@ -9869,8 +9878,12 @@ void draw_binds_carry(VkCommandBuffer to) {
 }
 void desc_stages_record(DescBound& k, const NvnState& s, const Program& p) {
     uint8_t mask = 0;
-    for (const Stage& st : p.stages)
-        if (st.nvn_stage >= 0 && st.nvn_stage < 8) mask |= (uint8_t)(1u << st.nvn_stage);
+    k.stage_masks = {};
+    for (const Stage& st : p.stages) {
+        if (st.nvn_stage < 0 || st.nvn_stage >= 8) continue;
+        mask |= (uint8_t)(1u << st.nvn_stage);
+        desc_reuse::add_masks(k.stage_masks, desc_reuse::stage_masks(st.nvn_stage, st.info));
+    }
     k.stage_mask = mask;
     k.build_id = dw().build_id;
     const uint64_t* ug = state_ubo_gen(s);
@@ -9879,18 +9892,14 @@ void desc_stages_record(DescBound& k, const NvnState& s, const Program& p) {
         k.ssbo_gen[i] = s.ssbo_gen[i];
         k.ubo_gen[i] = ug ? ug[i] : 0;
     }
+    k.bind = s.bind_gen;
 }
 bool desc_stages_match(const DescBound& k, const NvnState& s, const Program& p, bool allow_ubo_diff) {
     (void)p;
+    if (k.stage_mask & (1u << 5)) return false;   // (compute never reuses a graphics descriptor set)
     const uint64_t* ug = allow_ubo_diff ? nullptr : state_ubo_gen(s);
-    if (!allow_ubo_diff && !ug) return false;
-    for (int ns = 0; ns < 8; ns++) {
-        if (!(k.stage_mask & (1u << ns))) continue;
-        if (ns == 5) return false;
-        if (k.tex_gen[ns] != s.tex_gen[ns] || k.ssbo_gen[ns] != s.ssbo_gen[ns]) return false;
-        if (!allow_ubo_diff && k.ubo_gen[ns] != ug[ns]) return false;
-    }
-    return true;
+    return desc_reuse::generations_match(k.stage_masks, k.tex_gen, s.tex_gen, k.ssbo_gen, s.ssbo_gen, k.ubo_gen, ug, k.bind,
+                                         s.bind_gen, allow_ubo_diff);
 }
 /// wm_sig: what the draw's program makes of the write masks (program_wm_sig)
 int dyn_pack(const NvnState& s, const Targets& at, VkPrimitiveTopology topo, bool mesh, uint64_t wm_sig, float* fp, uint32_t* up,

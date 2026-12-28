@@ -65,3 +65,6 @@ ls_test(queue_hold_watch SOURCES queue_hold_watch.cpp CUTS qhw_queue_mutex qhw_w
         -Wno-unused-function)
 # (RX_VK_TEXELS_NO_WAIT: a WriteTexels with the render thread waits for no GPU work)
 ls_test(write_texels_no_wait SOURCES write_texels_no_wait.cpp CUTS write_texels texels_written_job texels_written_case WARN)
+# (bank-aware descriptor reuse: the generations binding ops move, and the masks a kept build compares)
+ls_test(desc_reuse_state SOURCES desc_reuse_state.cpp CUTS desc_reuse_apply_payload desc_reuse_apply_state
+        INCLUDES "${REPO}/gpu/vk/compat" "${REPO}/gpu/compat" "${REPO}/gpu/vk/eden" WARN)
