@@ -55,6 +55,8 @@ struct NvnState {
     bool occ_overflow = false;   // (the run's count is not known: too many draws, a colour draw, or split by another queue's
                                  // queries: its report stays "visible")
     bool occ_color = false;      // (a draw of the run writes colour: the game counts a real draw, not a depth-only box)
+    uint32_t occ_draws = 0;      // (draws this run took: kOccRun counts draws, not the batched queries)
+    bool occ_batch = false;      // (this run's last query is open and the next draw may join it)
 };
 
 // texture / sampler pool registrations (by handle id), as nvn_register_* keep them in the WebGPU renderer

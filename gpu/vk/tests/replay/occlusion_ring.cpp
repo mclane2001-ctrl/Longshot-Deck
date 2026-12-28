@@ -36,16 +36,19 @@ struct NvnState {
     bool render_enabled = true, raster_discard = false;
     uint64_t occ_next = 0, occ_first = 0, occ_limit = 0;
     bool occ_on = false, occ_overflow = false, occ_color = false;
+    uint32_t occ_draws = 0;
+    bool occ_batch = false;
     struct { uint32_t mask = 0; } chmask;   // (no colour written: the game's depth-only boxes)
 };
 struct DrawArgs {
-    bool indirect = false;
+    bool indirect = false, mesh = false;
     int groups[3] = {0, 1, 1};
     uint32_t first_task = 0;
     VkQueryPool occ_pool = VK_NULL_HANDLE;
     uint32_t occ_query = 0;
     uint64_t occ_number = 0;
-    mutable bool occ_issued = false, occ_deferred = false;
+    bool occ_join = false;
+    mutable bool occ_issued = false, occ_deferred = false, occ_keep = false;
     NvnState* occ_origin = nullptr;
 };
 struct Q { uint64_t count = 0; bool avail = false; };
@@ -142,29 +145,35 @@ void gpu_copies() {
         }
     copies_recorded.clear();
 }
+void occ_live_end();
+void occ_live_close() { occ_live_end(); }
 #include "cut/occ_ring.inc"
 #include "cut/occ_guard.inc"
 struct Program { bool fallback_task = false; } prog;
 uint32_t task_batch = 0;
 uint32_t fallback_task_groups(const Program&) { return task_batch; }
 #define SKIP_HERE() return
-enum Path { kDraws, kReturnsEarly, kVertexMissing, kReturnsBeforeGuard } path = kDraws;
+enum Path { kDraws, kReturnsEarly, kVertexMissing, kReturnsBeforeGuard, kEndAfterDraw, kKeepFalse } path = kDraws;
+bool batch_draws = false;   // (a draw with no after-draw guard leaves its query open for the next to join)
 uint64_t samples_each = 0;
 struct { int64_t batched = 0, batches = 0; } mesh_tally;   // (MeshCountDraws)
 bool mesh_in_batch = false;
 VkCommandBuffer replay_handoff_cmd(VkCommandBuffer c) { return c; }
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     OccIssue occ_issue{s, d};
+    if (!d.occ_join) occ_live_end();
     Program& p = prog;
     Program& plain = p;
     (void)s;
 #include "cut/occ_batch.inc"
     if (path == kReturnsBeforeGuard) return;
+    d.occ_keep = batch_draws && !d.mesh && (path == kDraws || path == kEndAfterDraw);   // (kKeepFalse: a capture or guard closes it)
     OccGuard occ(cmd, d);
     if (path == kVertexMissing) occ.drop(kOccVertexInput);
     if (path == kReturnsEarly) return;   // (a way out after the pass began: a missing sampler, a buffer not bound...)
     occ.issue();
     for (uint32_t q : open_q) drawn[q] += samples_each;   // (the draw command)
+    if (path == kEndAfterDraw) occ.end();   // (a capture ends the pass after the game's draw)
 }
 VkCommandBuffer cmd = (VkCommandBuffer)1;
 void gpu_runs() {
@@ -352,11 +361,12 @@ TEST_CASE("occlusion counts: summed once done, visible when not known for sure, 
     reset();
     auto g = draws(2);
     reset();
-    EXPECT(occ_pending.size() == 1 && occ_pending.front().addr == 0);
+    EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().first == g[0] &&
+           occ_freeing.front().n == 2 && occ_freeing.front().value == 44);
     ran(g, {1, 1});
     done_value = 44;
     occ_collect();
-    EXPECT(occ_pending.empty() && !gpu[g[0]].avail);
+    EXPECT(occ_pending.empty() && occ_freeing.empty() && !gpu[g[0]].avail);
     occ_end_buffer(S);
     {
         NvnState A = S, B = S;
@@ -769,7 +779,7 @@ TEST_CASE("an occlusion run stops taking queries after a draw never begins") {
         resets = reads = 0;
         begins = ends = 0;
         begun_twice = false, open_q.clear(), begun_q.clear(), drawn.clear();
-        path = kDraws, samples_each = 0, prog.fallback_task = false, task_batch = 0;
+        path = kDraws, batch_draws = false, samples_each = 0, prog.fallback_task = false, task_batch = 0;
         for (auto& q : gpu) q = {};
         for (auto& s : sent_in) s = 0;
         for (auto& e : occ_slots) e = {};
@@ -1048,6 +1058,369 @@ TEST_CASE("occlusion collection skips result zeroing and statistics when logging
     }
 }
 
+TEST_CASE("stages 5 and 6: batched queries share one scope, retire doomed runs at once") {
+    auto fresh = [] {
+        occ_live_end();
+        occ_pending.clear(), occ_freeing.clear();
+        occ_next_all = 0, S = NvnState{}, value = 10, done_value = 0;
+        occ_host = nullptr, occ_tail_valid = false;
+        resets = reads = 0;
+        begins = ends = 0;
+        begun_twice = false, open_q.clear(), begun_q.clear(), drawn.clear();
+        path = kDraws, batch_draws = false, samples_each = 0, prog.fallback_task = false, task_batch = 0;
+        for (auto& q : gpu) q = {};
+        for (auto& s : sent_in) s = 0;
+        for (auto& e : occ_slots) e = {};
+        occ_seq = 0, occ_st = {};
+        occ_part_lo = UINT64_MAX, occ_part_hi = 0;
+        guest.clear();
+    };
+    NvnState none;
+    none.occ_on = false;
+    auto take_draw = [&](Path p = kDraws, bool mesh = false) -> DrawArgs {
+        DrawArgs d;
+        d.mesh = mesh;
+        occ_take(S, d);
+        if (d.occ_pool) sent_in[d.occ_query] = value;
+        path = p;
+        draw(cmd, S, d);
+        path = kDraws;
+        return d;
+    };
+
+    // (stage 5: consecutive draws of one run share one query; the report counts the sum of all of them)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 100;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 3;
+    auto a = take_draw();
+    EXPECT(a.occ_pool && a.occ_number == 0 && !a.occ_join);
+    EXPECT(S.occ_batch && open_q.size() == 1 && begins == 1 && ends == 0);
+    auto b = take_draw();
+    EXPECT(b.occ_pool && b.occ_join && b.occ_number == a.occ_number && b.occ_query == a.occ_query);
+    EXPECT(S.occ_batch && open_q.size() == 1 && begins == 1 && ends == 0 && S.occ_next == 1 && S.occ_draws == 2);
+    auto c = take_draw();
+    EXPECT(c.occ_join && c.occ_query == a.occ_query && S.occ_draws == 3 && S.occ_next == 1);
+    report(0x11000, 300);
+    EXPECT(occ_pending.size() == 1 && occ_pending.front().first == 0 && occ_pending.front().n == 1);
+    EXPECT(!S.occ_batch && S.occ_draws == 0);
+    EXPECT(begins == 1 && ends == 1 && open_q.empty());   // (the report ends the batch before the run closes)
+    gpu_runs();
+    done_value = value;
+    occ_collect();
+    EXPECT(guest[0x11000] == 9 && occ_pending.empty());
+
+    // (stage 5: report ordering and query numbering continue across batches, each report summing its own query)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 101;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 3;
+    auto d = take_draw();
+    auto e = take_draw();
+    EXPECT(d.occ_query == 0 && e.occ_query == 0 && e.occ_join && S.occ_next == 1);
+    report(0x11010, 301);
+    occ_live_end();
+    EXPECT(occ_pending.size() == 1 && occ_pending.back().first == 0 && occ_pending.back().n == 1 && occ_pending.back().addr == 0x11010);
+    reset();
+    samples_each = 5;
+    auto f = take_draw();
+    auto g = take_draw();
+    EXPECT(f.occ_pool && !f.occ_join && f.occ_query == 1 && f.occ_number == 1);
+    EXPECT(g.occ_join && g.occ_query == 1 && S.occ_next == 2);
+    report(0x11020, 302);
+    EXPECT(occ_pending.size() == 2 && occ_pending.front().addr == 0x11010 && occ_pending.back().addr == 0x11020 &&
+           occ_pending.back().first == 1 && occ_pending.back().n == 1);
+    occ_live_end();
+    gpu_runs();
+    done_value = value;
+    occ_collect();
+    EXPECT(guest[0x11010] == 6 && guest[0x11020] == 10 && occ_pending.empty());
+
+    // (stage 5 look-ahead: the ring limit stops a new query, not a draw that joins the open one; after a boundary the same
+    // limit dooms the run and no more queries are allocated)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 110;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 2;
+    S.occ_limit = S.occ_next + 1;
+    auto ba = take_draw();
+    EXPECT(ba.occ_pool && S.occ_next == S.occ_limit && S.occ_batch);
+    auto bb = take_draw();
+    EXPECT(bb.occ_pool && bb.occ_join && bb.occ_query == ba.occ_query && !S.occ_overflow && S.occ_next == S.occ_limit);
+    occ_live_end();
+    EXPECT(!S.occ_batch && open_q.empty() && begins == 1 && ends == 1);
+    auto bc = take_draw();
+    EXPECT(!bc.occ_pool && S.occ_overflow && S.occ_next == S.occ_limit && begins == 1 && ends == 1);
+    auto be = take_draw();
+    EXPECT(!be.occ_pool && S.occ_next == S.occ_limit && begins == 1);
+    report(0x11030, 303);
+    EXPECT(guest[0x11030] == 4096 && occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().first == 0 &&
+           occ_freeing.front().n == 1 && occ_freeing.front().value == value);
+    reads = resets = 0;
+    done_value = value;
+    occ_collect();
+    EXPECT(reads == 0 && resets == 1 && occ_freeing.empty() && !gpu[0].avail && guest[0x11030] == 4096);
+
+    // (stage 5: the 256-draw limit counts drawings, not the single shared query; past it the run is doomed without a query)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 115;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 1;
+    for (uint32_t i = 0; i < kOccRun; i++) {
+        DrawArgs d;
+        occ_take(S, d);
+        EXPECT(d.occ_pool && (i == 0 || (d.occ_join && d.occ_query == 0)));
+        sent_in[d.occ_query] = value;
+        path = kDraws;
+        draw(cmd, S, d);
+    }
+    EXPECT(!S.occ_overflow && S.occ_draws == kOccRun && S.occ_next == 1 && S.occ_batch && begins == 1 && ends == 0);
+    DrawArgs over;
+    occ_take(S, over);
+    EXPECT(!over.occ_pool && S.occ_overflow && S.occ_next == 1 && S.occ_draws == kOccRun);
+    EXPECT(draws(1).empty());   // (no allocation after the doom)
+    occ_live_end();
+    EXPECT(open_q.empty() && begins == ends && ends == 1);
+    report(0x11050, 305);
+    EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().first == 0 && occ_freeing.front().n == 1);
+    done_value = value + 1;
+    occ_collect();
+    EXPECT(occ_freeing.empty() && guest[0x11050] == 4096);
+
+    // (stage 5: a mesh draw never joins the open batch query)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 120;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 2;
+    auto ma = take_draw();
+    EXPECT(ma.occ_pool && S.occ_batch && open_q.size() == 1);
+    auto mm = take_draw(kDraws, true);
+    EXPECT(mm.occ_pool && !mm.occ_join && mm.occ_query != ma.occ_query && mm.occ_number == ma.occ_number + 1 && S.occ_next == 2);
+    EXPECT(!S.occ_batch && open_q.empty() && begins == 2 && ends == 2);
+    report(0x11040, 304);
+    occ_live_end();
+    gpu_runs();
+    done_value = value;
+    occ_collect();
+    EXPECT(guest[0x11040] == 4 && occ_pending.empty());
+
+    // (stage 5: a joined draw that fails closes the shared query and dooms the run)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 130;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 4;
+    auto fa = take_draw();
+    EXPECT(fa.occ_pool && S.occ_batch);
+    DrawArgs fail;
+    occ_take(S, fail);
+    EXPECT(fail.occ_pool && fail.occ_join && fail.occ_query == fa.occ_query);
+    sent_in[fail.occ_query] = value;
+    path = kReturnsEarly;
+    draw(cmd, S, fail);
+    path = kDraws;
+    EXPECT(S.occ_overflow && !S.occ_batch && open_q.empty() && begins == 1 && ends == 1);
+    EXPECT(occ_pending.empty() && occ_freeing.empty());
+    report(0x11060, 306);
+    EXPECT(guest[0x11060] == 4096 && occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().first == 0 &&
+           occ_freeing.front().n == 1);
+    gpu_runs();
+    done_value = value;
+    reads = 0;
+    occ_collect();
+    EXPECT(reads == 0 && occ_freeing.empty() && !gpu[0].avail && guest[0x11060] == 4096);
+
+    // (stage 5: an explicit end after a joined draw closes the shared query even when the draw would keep it open; the next
+    // draw starts a new query)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 140;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 1;
+    auto ea = take_draw();
+    EXPECT(ea.occ_pool && S.occ_batch && open_q.size() == 1);
+    auto eb = take_draw(kEndAfterDraw);
+    EXPECT(eb.occ_join && eb.occ_query == ea.occ_query && !S.occ_overflow && !S.occ_batch && open_q.empty() && begins == 1 && ends == 1);
+    auto ec = take_draw();
+    EXPECT(ec.occ_pool && !ec.occ_join && ec.occ_query == ea.occ_query + 1 && ec.occ_number == 1 && S.occ_next == 2 && S.occ_batch);
+    report(0x11070, 307);
+    EXPECT(occ_pending.size() == 1 && occ_pending.front().first == 0 && occ_pending.front().n == 2);
+    occ_live_end();
+    gpu_runs();
+    done_value = value;
+    occ_collect();
+    EXPECT(guest[0x11070] == 3 && occ_pending.empty());
+
+    // (stage 5: a successful joined draw that may not keep the query open closes it without dooming the run)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 142;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 2;
+    auto ka = take_draw();
+    EXPECT(ka.occ_pool && S.occ_batch && open_q.size() == 1);
+    auto kb = take_draw(kKeepFalse);
+    EXPECT(kb.occ_join && kb.occ_query == ka.occ_query && !S.occ_overflow && !S.occ_batch && open_q.empty() &&
+           begins == 1 && ends == 1);
+    auto kc = take_draw();
+    EXPECT(kc.occ_pool && !kc.occ_join && kc.occ_query == ka.occ_query + 1 && kc.occ_number == 1 && S.occ_next == 2 && S.occ_batch);
+    report(0x11078, 307);
+    EXPECT(occ_pending.size() == 1 && occ_pending.front().first == 0 && occ_pending.front().n == 2);
+    gpu_runs();
+    done_value = value;
+    occ_collect();
+    EXPECT(guest[0x11078] == 6 && occ_pending.empty());
+
+    // (stage 5: command-buffer, state-copy, reset and close boundaries close a live batch query and clear the batch state)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 145;
+    begin(S, none);
+    reset();
+    batch_draws = true, samples_each = 1;
+    auto boundary_a = take_draw();
+    EXPECT(boundary_a.occ_pool && S.occ_batch && open_q.size() == 1 && begins == 1 && ends == 0);
+    occ_end_buffer(S);
+    EXPECT(!S.occ_batch && open_q.empty() && begins == 1 && ends == 1);
+    begin(S, none);
+    reset();
+    (void)take_draw();
+    EXPECT(S.occ_batch && open_q.size() == 1);
+    begin(S, none);
+    EXPECT(!S.occ_batch && open_q.empty() && begins == ends);
+    reset();
+    (void)take_draw();
+    EXPECT(S.occ_batch && open_q.size() == 1);
+    NvnState C = S;
+    occ_state_copied(C);
+    EXPECT(!S.occ_batch && !C.occ_batch && open_q.empty() && begins == ends && !C.occ_on && C.occ_first == C.occ_next &&
+           C.occ_draws == 0);
+    reset();
+    (void)take_draw();
+    EXPECT(S.occ_batch && open_q.size() == 1);
+    const OccRun closed = occ_close(S, true);
+    EXPECT(closed.samples && closed.n == 1 && !S.occ_batch && S.occ_draws == 0 && open_q.empty() && begins == ends);
+    reset();
+    (void)take_draw();
+    EXPECT(S.occ_batch && open_q.size() == 1);
+    reset();
+    EXPECT(!S.occ_batch && S.occ_draws == 0 && open_q.empty() && begins == ends);
+
+    // (stage 6: a reset with no report retires its queries at once, and the reset waits for their submission)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 160;
+    begin(S, none);
+    reset();
+    auto qr = draws(2);
+    reset();
+    EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().first == qr[0] && occ_freeing.front().n == 2 &&
+           occ_freeing.front().value == 160);
+    done_value = 159;
+    reads = resets = 0;
+    occ_collect();
+    EXPECT(occ_freeing.size() == 1 && resets == 0 && reads == 0);
+    done_value = 160;
+    occ_collect();
+    EXPECT(occ_freeing.empty() && resets == 1 && reads == 0 && !gpu[qr[0]].avail && !gpu[qr[1]].avail);
+
+    // (stage 6: a report with only its flag written is proven invalid and retired without pending or a pool read)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 170;
+    begin(S, none);
+    reset();
+    auto qf = draws(1);
+    const OccRun flag_run = occ_close(S, true);
+    guest[0x11080] = 4096, guest[0x11088] = 400;
+    occ_reported(flag_run, 0x11080, 400, true, value);
+    EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().first == qf[0] && occ_freeing.front().n == 1 &&
+           occ_freeing.front().value == 170);
+    done_value = 170;
+    reads = resets = 0;
+    occ_collect();
+    EXPECT(reads == 0 && resets == 1 && occ_freeing.empty() && guest[0x11080] == 4096);
+
+    // (stage 1/6: an addr 0 pending report already queued is still classified dead before any pool read, then retired)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 190;
+    begin(S, none);
+    reset();
+    auto qz = draws(2);
+    occ_pending_push({0, 0, qz[0], 2, value, rec_part_next});
+    done_value = 0;
+    reads = resets = 0;
+    occ_collect();
+    EXPECT(reads == 0 && occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().first == qz[0] &&
+           occ_freeing.front().n == 2 && occ_freeing.front().value == 190);
+    done_value = value;
+    occ_collect();
+    EXPECT(reads == 0 && resets == 1 && occ_freeing.empty() && !gpu[qz[0]].avail && !gpu[qz[1]].avail);
+
+    // (stage 6: retirement keeps the reset order by submission value, even when a later report retires earlier)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 180;
+    begin(S, none);
+    reset();
+    auto qa = draws(1);
+    report(0x11090, 401);
+    ran(qa, {0});
+    done_value = 0;
+    reads = resets = 0;
+    occ_collect();
+    EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().value == 180);
+    value = 175;
+    reset();
+    auto qb = draws(1);
+    reset();
+    EXPECT(occ_freeing.size() == 2 && occ_freeing.back().first == qb[0] && occ_freeing.back().n == 1 && occ_freeing.back().value == 180);
+    done_value = 179;
+    occ_collect();
+    EXPECT(resets == 0 && occ_freeing.size() == 2);
+    done_value = 180;
+    occ_collect();
+    EXPECT(resets == 2 && occ_freeing.empty());
+
+    // (stage 6: a queue split retires the open run at once without a pending entry)
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    value = 150;
+    NvnState A = S;
+    begin(A, none);
+    reset(A);
+    auto sqa = draws(2, A);
+    occ_end_buffer(A);
+    NvnState B = A;
+    occ_state_copied(B);
+    begin(B, A);
+    reset(B);
+    auto sqb = draws(1, B);
+    occ_end_buffer(B);
+    reads = resets = 0;
+    begin(A, none);
+    EXPECT(occ_pending.empty() && occ_freeing.size() == 1 && occ_freeing.front().first == sqa[0] && occ_freeing.front().n == 2 &&
+           occ_freeing.front().value == 150);
+    EXPECT(A.occ_overflow && A.occ_first == A.occ_next && A.occ_next == sqb[0] + 1 && !A.occ_batch);
+    done_value = 150;
+    occ_collect();
+    EXPECT(reads == 0 && resets == 1 && occ_freeing.empty() && !gpu[sqa[0]].avail && !gpu[sqa[1]].avail);
+}
+
 TEST_CASE("occlusion diagnostics count reports and doom reasons when logging is on") {
     if (!std::getenv("LS_OCC_LOG_CHILD")) {
 #ifdef _WIN32
@@ -1162,6 +1535,27 @@ TEST_CASE("the wiring: every draw takes its query before it is recorded; each dr
     const std::string fn = src_block(draw, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {");
     const size_t guard = src_at(fn, "OccGuard occ(cmd, d);");
     src_in_order(fn, {"StatsQuery stats_query(cmd, p, d);", "OccGuard occ(cmd, d);"});
+    src_in_order(fn, {"StatsQuery stats_query(cmd, p, d);", "d.occ_keep = !d.mesh", "OccGuard occ(cmd, d);"});
+    CHECK(src_has(fn, "d.occ_keep = !d.mesh && !capture_guard.cmd && !rt_guard.cmd && !history_guard.cmd && !after_guard.cmd && !each_guard.cmd && !stats_query.cmd;"));
+    src_in_order(fn, {"OccIssue occ_issue{s, d};", "if (!d.occ_join) occ_live_end();"});
+    CHECK(src_has(src_block(draw, "void occ_live_close() {"), "occ_live_end();"));
+    src_in_order(src_block(replay, "void occ_begin_buffer("), {"occ_live_close();", "if (s.occ_next != occ_next_all)"});
+    src_in_order(src_block(replay, "void occ_end_buffer("), {"occ_live_close();", "occ_next_all = s.occ_next;"});
+    src_in_order(src_block(replay, "void occ_state_copied("), {"occ_live_close();", "s.occ_on = false"});
+    src_in_order(src_block(replay, "void occ_counter_reset("), {"if (!plan) occ_live_close();", "occ_retire("});
+    src_in_order(src_block(replay, "OccRun occ_close("), {"if (!plan) occ_live_close();", "s.occ_draws = 0"});
+    CHECK(src_has(src_block(replay, "void plan_run(PartPlan& plan, const NvnState& s0, const uint64_t* ubo_gen0, const uint8_t* p, const uint8_t* end, bool fault) {"),
+                  "occ_close(s, (uint32_t)payload<nvn_p_counter>(a, avail).type == NVN_COUNTER_TYPE_SAMPLES_PASSED, true);"));
+    src_in_order(src_block(draw, "void end_pass(VkCommandBuffer cmd) {"), {"occ_live_end();", "if (!ps.open) return;"});
+    src_in_order(src_block(draw, "void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {"),
+                 {"occ_live_end();", "rec_cmd = cmd;"});
+    src_in_order(src_block(draw, "bool mesh_batch_segment_begin() {"), {"occ_live_end();", "RecordingRes& r = *cur;"});
+    size_t mesh_ends = 0;
+    for (size_t at = fn.find("occ.end();   // (the capture's draws are not the game's draw)"); at != std::string::npos;
+         at = fn.find("occ.end();   // (the capture's draws are not the game's draw)", at + 1))
+        mesh_ends++;
+    CHECK(mesh_ends == 2);
+    src_in_order(src_block(draw, "static void motion_capture_after("), {"occ.end();", "motion_capture(cmd,"});
     src_in_order(fn, {"begin_pass(cmd, at);", "OccGuard occ(cmd, d);"});
     std::string before = fn.substr(0, guard);
     for (size_t at; (at = before.find("batch.occ_pool")) != std::string::npos;) before.erase(at, 14);

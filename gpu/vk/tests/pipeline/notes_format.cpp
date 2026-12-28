@@ -8,7 +8,7 @@
 #include "std_all.h"
 #include <cctype>
 
-static const std::map<int, std::string> kRecorded = {{1, "6391e622ca8a3cb1"}};
+static const std::map<int, std::string> kRecorded = {{1, "6391e622ca8a3cb1"}, {2, "035dd320197d8c33"}};
 
 static std::string normal(const std::string& t) {   // (comments out, spacing collapsed)
     std::string out;

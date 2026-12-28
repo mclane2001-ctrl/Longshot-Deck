@@ -45,10 +45,12 @@ static bool part_ends_before_draw() { return before_draw; }
 typedef struct VkQueryPool_T* VkQueryPool;
 #define VK_NULL_HANDLE nullptr
 struct DrawArgs {
+    bool mesh = false;
     VkQueryPool occ_pool = nullptr;
     uint32_t occ_query = 0;
     uint64_t occ_number = 0;
-    mutable bool occ_issued = false, occ_deferred = false;
+    bool occ_join = false;
+    mutable bool occ_issued = false, occ_deferred = false, occ_keep = false;
     NvnState* occ_origin = nullptr;
 };
 static uint64_t rec_part_next = 0;
@@ -62,6 +64,7 @@ static int64_t ub_gen = 0;
 static uint64_t the_gens[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 static const uint64_t* ubo_gen_for(const NvnState&) { return the_gens; }
 static void note_rebound(const nvn_prog&) {}   // (apply_state<true>'s alone: the walk's <false> never calls it)
+static void occ_live_close() {}   // (the plan walk models the state alone: no live query on this thread)
 #include "cut/part_max_parts.inc"
 ;
 constexpr uint64_t kOccPool = 1 << 16;
@@ -72,6 +75,12 @@ static VkQueryPool occ_pool = VK_NULL_HANDLE;
 ;
 static std::deque<OccReport> occ_pending;
 static void occ_pending_push(const OccReport& o) { occ_pending.push_back(o); }
+struct OccFree { uint64_t first, n, value; };
+static std::deque<OccFree> occ_freeing;
+static void occ_freeing_push(const OccFree& f) { occ_freeing.push_back(f); }
+static void occ_retire(uint64_t first, uint64_t n, uint64_t value) {
+    if (n) occ_freeing_push({first, n, value});
+}
 #include "cut/part_payload.inc"
 #include "cut/part_occ_struct.inc"
 ;
@@ -127,6 +136,7 @@ static int replay_model(const Stream& st, size_t from, const NvnState& s0, const
         std::memcpy(&h, p, 8);
         if (next < plan.n && p == plan.cuts[next].at) {
             const PlanCut& c = plan.cuts[next++];
+            r.occ_batch = false;   // (the part ends its pass and closes its batched query)
             if (c.exact || !exact_only)
                 if (const char* what = plan_differs(c, r, gens.data(), ub)) {
                     differ++;
@@ -137,7 +147,10 @@ static int replay_model(const Stream& st, size_t from, const NvnState& s0, const
         const uint32_t avail = h.size - 8;
         switch (h.op) {
         case NOP_END: return next == plan.n ? differ : -1;
-        case NOP_WAIT_EVENT: case NOP_DISPATCH_INDIRECT: break;
+        case NOP_WAIT_EVENT: break;
+        case NOP_DISPATCH_INDIRECT:
+            if (r.render_enabled) r.occ_batch = false;
+            break;
         case NOP_REPORT_COUNTER:
             occ_close(r, (uint32_t)payload<nvn_p_counter>(a, avail).type == NVN_COUNTER_TYPE_SAMPLES_PASSED);
             break;
@@ -154,13 +167,17 @@ static int replay_model(const Stream& st, size_t from, const NvnState& s0, const
         }
         case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH: {
             DrawArgs da;
+            if (h.op == NOP_DRAW_MESH) da.mesh = true;
             occ_take(r, da);
+            if (r.render_enabled && !r.raster_discard)
+                r.occ_batch = h.op == NOP_DRAW_MESH ? false : da.occ_pool != nullptr;
             r.samples_passed += 16;
             break;
         }
         case NOP_DISPATCH: {   // (dispatch() writes the grid; the compare leaves it out)
             const auto d = payload<nvn_p_dispatch>(a, avail);
             r.grid[0] = (uint32_t)d.x, r.grid[1] = (uint32_t)d.y, r.grid[2] = (uint32_t)d.z;
+            if (r.render_enabled) r.occ_batch = false;
             break;
         }
         default:
@@ -176,6 +193,7 @@ static void fresh(bool want_before_draw = false) {
     std::fill(mem.begin(), mem.end(), 0);
     rec_parts = 0, part_work = 0, part_end_wanted = false, pass_open_now = false, before_draw = want_before_draw;
     occ_pending.clear();
+    occ_freeing.clear();
     occ_on_now = false;
     occ_part_lo = UINT64_MAX, occ_part_hi = 0;
     plan.fallback_capacity = 0;
@@ -469,8 +487,36 @@ static void occlusion() {
     PCHECK(plan.n == 1 && plan.cuts[0].s.occ_next == 40 && plan.cuts[0].s.occ_on, "the walk's state took no queries");
     const int d = replay_model(st, 0, s, gens0, plan);
     PCHECK(d == 0, "%d cuts differ from the replay", d);
-    PCHECK(!occ_pending.empty() && occ_part_lo == 0, "the model of the replay queued nothing (the case proves nothing)");
+    PCHECK(!occ_freeing.empty() && occ_part_lo == 0, "the model of the replay retired nothing (the case proves nothing)");
     occ_host = nullptr;
+}
+
+static void occlusion_batch() {
+    fresh();
+    occ_pool = (VkQueryPool)1;
+    static NvnState s;
+    std::memcpy(&s, &s0, sizeof s);
+    s.occ_limit = 1000;
+    Stream st;
+    st.reset();
+    nvn_p_bind_state depth_only{};
+    depth_only.kind = 2;
+    st.op(NOP_BIND_STATE, depth_only);
+    for (int i = 0; i < 5; i++) {
+        st.draws(100);
+        st.report(0x100 + 8 * i);
+        st.reset();
+    }
+    st.draws(12);   // (512 draws in one pass: the part ends at the ceiling while a batch is open)
+    st.end();
+    plan_run(plan, s, gens0, st.at(0), nullptr, false);
+    PCHECK(plan.n == 1 && plan.cuts[0].s.occ_draws == 12 && !plan.cuts[0].s.occ_batch && plan.cuts[0].s.occ_on,
+          "the batching plan cut: %d cuts, draws %u, batch %d, on %d", (int)plan.n,
+          plan.n ? plan.cuts[0].s.occ_draws : 0u, plan.n ? (int)plan.cuts[0].s.occ_batch : -1, plan.n ? (int)plan.cuts[0].s.occ_on : -1);
+    PCHECK(occ_pending.empty() && occ_freeing.empty(), "the walk queued or retired runs");
+    const int d = replay_model(st, 0, s, gens0, plan);
+    PCHECK(d == 0, "%d batching cuts differ from the replay", d);
+    occ_pool = VK_NULL_HANDLE;
 }
 
 static void program_copy() {
@@ -557,7 +603,7 @@ static void fields() {
 
 TEST_CASE("the part plan's walk against a model of the replay") {
     for (void (*c)() : {placement, adaptive, before_draw_case, fallback_batch_case, conditions, wait, uniform_updates, program_copy,
-                        occlusion, clears, hooks, fault, fields})
+                        occlusion, occlusion_batch, clears, hooks, fault, fields})
         c();
     CHECK(failures == 0);
 }

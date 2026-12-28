@@ -228,6 +228,8 @@ T& tls_make(T*& slot) {
         return p ? *p : tls_make(name##_tls);                                         \
     }
 
+void occ_live_end();   // (below: ends the open batched occlusion query before a pass or query scope boundary)
+
 // ---- (longshot) RX_VK_PROF_FINE=1: where a draw's time goes, finer than the frame line's phases, and what each draw does ----
 // Off, each site is a test of one constant. On, a timed site reads the clock twice (~15 ns; the frame line's phases grow by the same, so
 // compare a run with it on to another with it on) and the sums are logged with the frame statistics, "a frame (fine)": the times in ms a
@@ -3620,7 +3622,7 @@ bool note_sane(PipeNote& n) {
 /// after an update then knew nothing of what play had drawn. Stamped now by how a note is laid out: kNotesFormat, raised with any
 /// change to PipeNote, NvnState or the NVN structs NvnState holds (gpu/vk/tests/pipeline/notes_format.cpp holds their fingerprint and fails
 /// until it is). A file of this translator stamped as before (pipelines_stamp_ok) is read too, and stamped anew when read
-constexpr uint32_t kNotesFormat = 1;
+constexpr uint32_t kNotesFormat = 2;
 uint64_t notes_stamp() {
     static const uint64_t stamp = [] {
         uint64_t h = 0xCBF29CE484222325ull;
@@ -9187,6 +9189,7 @@ bool mesh_batch_holds(VkCommandBuffer cmd) {
 /// A segment begun and made the one recorded: a secondary command buffer of the recording slot's pool, continuing the pass's rendering
 /// (false: none could be had)
 bool mesh_batch_segment_begin() {
+    occ_live_end();   // (a query cannot straddle a batch's secondary command buffers)
     RecordingRes& r = *cur;
     if (!r.batch_pool) {
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -12312,6 +12315,7 @@ static void sim_turf_prepare_readback(RecordingRes& r) {
 
 void pipelines_undrawn_tick();   // (below, with pipeline_keep_ready)
 void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
+    occ_live_end();   // (no query crosses recordings)
     rec_cmd = cmd;
     pipelines_undrawn_tick();   // (the pipelines made ahead that no draw took, let go after a while)
     cmd_fast_begin_recording();      // (RX_VK_CMD_FAST read for the recording; HOS_AB flips between recordings)
@@ -12690,6 +12694,7 @@ void seg_xfer_refused(const char* what, uint64_t gpu, uint64_t size, const char*
                 (unsigned long long)size, why, (long long)n);
 }
 void end_pass(VkCommandBuffer cmd) {
+    occ_live_end();   // (a batched query ends inside the pass it began in)
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
     if (ps.pending.active) {
         // (PerfInstr L1: the clear-only pass is begun here and ended below; begin_pass says a reason of its own for the end_pass it
@@ -13938,19 +13943,50 @@ void StatsQuery::gpu_dump(VkCommandBuffer cmd, const NvnState& s, uint64_t prog,
 // object hidden that may be in view. Made after StatsQuery, so it ends first: StatsQuery's end copies outside the pass.
 enum OccNotBegun { kOccReturned, kOccVertexInput, kOccTaskBatches };
 std::atomic<uint64_t> occ_not_begun[3];
+// (stage 5) The one batched query open on this thread's command stream. A query left open across draws stays inside the
+// pass and is ended before any command that is not those draws (capture, clear, pass end, command buffer split, batch segment).
+struct OccLive {
+    VkCommandBuffer cmd;
+    VkQueryPool pool;
+    uint32_t q;
+    NvnState* state;   // (the run whose next draw may join it)
+    bool open;
+};
+thread_local OccLive occ_live{};
+void occ_live_end() {
+    if (!occ_live.open) return;
+    vkCmdEndQuery(occ_live.cmd, occ_live.pool, occ_live.q);
+    if (occ_live.state) occ_live.state->occ_batch = false;
+    occ_live = {};
+}
 struct OccGuard {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkQueryPool pool = VK_NULL_HANDLE;
     uint32_t q = 0;
     bool begun = false;
+    bool joined = false;   // (the query was already open from the previous draw)
+    bool keep = false;     // (leave it open for the next draw to join)
     bool* issued = nullptr;   // (DrawArgs::occ_issued: the for-this-draw query began)
-    OccGuard(VkCommandBuffer c, const DrawArgs& d) : cmd(c), pool(d.occ_pool), q(d.occ_query), issued(&d.occ_issued) {}
+    NvnState* state = nullptr;
+    OccGuard(VkCommandBuffer c, const DrawArgs& d)
+        : cmd(c), pool(d.occ_pool), q(d.occ_query), joined(d.occ_join), keep(d.occ_keep), issued(&d.occ_issued), state(d.occ_origin) {}
     OccGuard(const OccGuard&) = delete;
     OccGuard& operator=(const OccGuard&) = delete;
-    /// the draw command comes next: its query begins
+    /// the draw command comes next: its query begins (or is the batch's query already open)
     void issue() {
         if (!pool || begun) return;
+        if (joined) {
+            if (occ_live.open && occ_live.cmd == cmd && occ_live.pool == pool && occ_live.q == q) {
+                begun = true;
+                if (issued) *issued = true;
+                return;
+            }
+            pool = VK_NULL_HANDLE;   // (the batch's query is not open: the draw stays unknown)
+            return;
+        }
+        occ_live_end();   // (a new query never begins inside another)
         vkCmdBeginQuery(cmd, pool, q, dev.occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        occ_live = {cmd, pool, q, state, true};
         begun = true;
         if (issued) *issued = true;
     }
@@ -13958,18 +13994,26 @@ struct OccGuard {
     void drop(OccNotBegun why) {
         if (!pool || begun) return;
         occ_not_begun[why].fetch_add(1, std::memory_order_relaxed);
-        pool = VK_NULL_HANDLE;
+        if (joined && occ_live.open && occ_live.cmd == cmd && occ_live.pool == pool && occ_live.q == q) occ_live_end();
+        pool = VK_NULL_HANDLE, joined = false;
     }
     /// the draw command is recorded and more follows that is not the game's (rt_xfb_capture, which ends the pass): its query
     /// ends here, inside the pass it began in, and counts the game's draw alone
     void end() {
         if (!begun) return;
-        vkCmdEndQuery(cmd, pool, q);
-        begun = false, pool = VK_NULL_HANDLE;
+        occ_live_end();
+        begun = false, joined = false, pool = VK_NULL_HANDLE;
     }
     ~OccGuard() {
-        if (begun) vkCmdEndQuery(cmd, pool, q);
-        else drop(kOccReturned);
+        if (begun) {
+            if (keep && state) {
+                state->occ_batch = true;
+            } else {
+                occ_live_end();
+            }
+        } else {
+            drop(kOccReturned);
+        }
     }
 };
 /// (longshot) Every way out of draw(): a draw that returns without beginning its occlusion query makes its run's count
@@ -13983,6 +14027,9 @@ struct OccIssue {
         NvnState* origin = d.occ_origin;
         if (origin && origin != &s && origin->occ_on && d.occ_number >= origin->occ_first && d.occ_number < origin->occ_next)
             origin->occ_overflow = true;
+        s.occ_batch = false;
+        if (origin) origin->occ_batch = false;
+        if (d.occ_join) occ_live_end();
     }
 };
 
@@ -14028,6 +14075,8 @@ void StatsQuery::copy_args(VkCommandBuffer cmd, const DrawArgs& d, uint32_t inde
     }
 }
 } // namespace
+/// (longshot) Ends any open batched occlusion query (the replay's report, reset, state copy and recording boundaries)
+void occ_live_close() { occ_live_end(); }
 /// (RX_VK_GP_TABLE) the page table's last line, at close
 void page_table_check_close() { gp_table_check_log(true); }
 /// (longshot) the occlusion queries draw() left unbegun since the last call, by why (vk_draw.h)
@@ -18140,6 +18189,7 @@ TLS_OBJECT(prog_fast_mru_tls, ProgFastMru)
 
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     OccIssue occ_issue{s, d};   // (before every early return: a draw that never begins its query invalidates the run)
+    if (!d.occ_join) occ_live_end();   // (a draw outside the batch ends the previous query before recording anything)
 #ifdef TRACY_ENABLE
     HT_SCOPE_DRAW("draw");
 #endif
@@ -19319,6 +19369,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         }
     }
     StatsQuery stats_query(cmd, p, d);   // (EvilOOT, RX_VK_DRAW_STATS)
+    d.occ_keep = !d.mesh && !capture_guard.cmd && !rt_guard.cmd && !history_guard.cmd && !after_guard.cmd && !each_guard.cmd && !stats_query.cmd;
     OccGuard occ(cmd, d);   // (longshot: after stats_query, so it ends first, inside the pass; begun by occ.issue())
     if (stats_frame_now() && stats_prog_wanted(p.key)) {   // (and the wanted programs' buffers: a mesh draw's stages, fragment)
         for (const int stage : {6, 7, 1}) stats_dump_stage(p.key, s, stage);
@@ -19416,6 +19467,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                     vkCmdDrawMeshTasksIndirectEXT(cmd, mesh_conv_buf, mesh_conv_off, conv_n, 12);
                 // (longshot, #1449: a listed program's two runs for its motion, the same arguments)
                 if (temporal_meshcap_program(p.key)) [[unlikely]] {
+                    occ.end();   // (the capture's draws are not the game's draw)
                     const VkBuffer cb_ = mesh_conv_buf;
                     const VkDeviceSize co = mesh_conv_off;
                     mesh_capture_after(cmd, looked, s, at, topo, d, [&](VkCommandBuffer c) {
@@ -19445,13 +19497,15 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             else
                 vkCmdDrawMeshTasksIndirectEXT(cmd, mesh_args.buffer, mesh_args.offset, (uint32_t)std::max(d.max, 1), step);
             // (longshot, #1449: a listed program's two runs for its motion, the same arguments)
-            if (temporal_meshcap_program(p.key)) [[unlikely]]
+            if (temporal_meshcap_program(p.key)) [[unlikely]] {
+                occ.end();   // (the capture's draws are not the game's draw)
                 mesh_capture_after(cmd, looked, s, at, topo, d, [&](VkCommandBuffer c) {
                     if (cnt && vkCmdDrawMeshTasksIndirectCountEXT)
                         vkCmdDrawMeshTasksIndirectCountEXT(c, mesh_args.buffer, mesh_args.offset, cnt.buffer, cnt.offset, d.max, step);
                     else
                         vkCmdDrawMeshTasksIndirectEXT(c, mesh_args.buffer, mesh_args.offset, (uint32_t)std::max(d.max, 1), step);
                 });
+            }
         } else {
             mesh_first_push_direct(cmd, p, cb, d.first_task);
             occ.issue();

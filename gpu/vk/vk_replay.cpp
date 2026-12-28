@@ -1345,6 +1345,12 @@ void occ_freeing_pop() {
     if (first == occ_tail_cached) occ_tail_valid = false;
     else occ_tail_snapshot();
 }
+/// (stage 6) A run that cannot produce a valid report: its queries retire at once, waiting only for their submission to finish
+/// before the reset (the same ordering as occ_collect's freeing entries)
+void occ_retire(uint64_t first, uint64_t n, uint64_t value) {
+    if (!n) return;
+    occ_freeing_push({first, n, std::max(value, occ_freeing.empty() ? 0 : occ_freeing.back().value)});
+}
 // (each report slot's latest report: a count is written only over the report it belongs to. The timestamp word alone
 // was not enough: two reports into one slot within a tick (~0.5 us at RX_VK_TS_SCALE 0.1) look the same)
 // Kept in a direct-mapped table (no allocation, one cache line a lookup): a slot that shares an entry with another evicts
@@ -1471,43 +1477,57 @@ bool occ_room(uint64_t oldest_open) {
 /// "visible". (Each queue had its own count before: two queues handed out the same queries.) value: the submission it goes
 /// out in. Then the limit, from the ring's room (oldest_open: the other states' oldest open run, occ_room)
 void occ_begin_buffer(NvnState& s, uint64_t value, uint64_t oldest_open) {
+    occ_live_close();
     if (s.occ_next != occ_next_all) {
         if (s.occ_on) {
             if (s.occ_next > s.occ_first)
-                occ_pending_push({0, 0, s.occ_first, s.occ_next - s.occ_first, value, rec_part_next});
+                occ_retire(s.occ_first, s.occ_next - s.occ_first, value);
             if (occ_log_on() && (s.occ_next > s.occ_first || !s.occ_overflow)) occ_st.split++;
             s.occ_overflow = true;
             s.occ_first = occ_next_all;
         }
         s.occ_next = occ_next_all;
     }
+    s.occ_batch = false;
     if (s.occ_on) oldest_open = std::min(oldest_open, s.occ_first);
     s.occ_limit = occ_room(oldest_open) ? s.occ_next + kOccBuffer : 0;
 }
 /// ... and ends: the queries it took are the counter's
-void occ_end_buffer(const NvnState& s) { occ_next_all = s.occ_next; }
+void occ_end_buffer(NvnState& s) {
+    occ_live_close();
+    occ_next_all = s.occ_next;
+    s.occ_batch = false;
+}
 /// A queue's state made as a copy of another's: a run the other has open is not this queue's
 void occ_state_copied(NvnState& s) {
+    occ_live_close();
     s.occ_on = false, s.occ_overflow = false, s.occ_color = false;
     s.occ_first = s.occ_next;
+    s.occ_draws = 0, s.occ_batch = false;
 }
 /// A samples-passed reset (NOP_RESET_COUNTER): a run begins; one still open had no report: its queries are freed
 void occ_counter_reset(NvnState& s, uint64_t value, bool plan = false) {   // (plan: plan_run's walk, the state alone)
+    if (!plan) occ_live_close();
     if (!plan && s.occ_on && s.occ_next > s.occ_first)
-        occ_pending_push({0, 0, s.occ_first, s.occ_next - s.occ_first, value, rec_part_next});
+        occ_retire(s.occ_first, s.occ_next - s.occ_first, value);
     s.occ_on = s.occ_next < s.occ_limit;
     s.occ_first = s.occ_next;
     s.occ_overflow = false;
     s.occ_color = false;
+    s.occ_draws = 0;
+    s.occ_batch = false;
 }
 /// The run a report counts, closed (NOP_REPORT_COUNTER)
 struct OccRun {
     uint64_t first = 0, n = 0;
     bool counted = false, color = false, samples = false;
 };
-OccRun occ_close(NvnState& s, bool samples_passed) {
+OccRun occ_close(NvnState& s, bool samples_passed, bool plan = false) {
     OccRun r;
-    if (!samples_passed || !s.occ_on) return r;
+    if (!samples_passed) return r;
+    if (!plan) occ_live_close();
+    s.occ_draws = 0, s.occ_batch = false;
+    if (!s.occ_on) return r;
     r.first = s.occ_first, r.n = s.occ_next - s.occ_first;
     r.counted = !s.occ_overflow, r.color = s.occ_color, r.samples = true;
     s.occ_on = false, s.occ_overflow = false;
@@ -1526,8 +1546,12 @@ void occ_reported(const OccRun& run, uint64_t addr, uint64_t ts, bool flag_writt
     if (!occ_pool) return;
     if (run.samples && occ_log_on()) occ_st.reports++;
     const uint64_t seq = occ_slot_next(addr);
-    if (run.n)
-        occ_pending_push({run.counted && !flag_written ? addr : 0, ts, run.first, run.n, value, rec_part_next, run.color, seq});
+    if (run.n) {
+        if (run.counted && !flag_written)
+            occ_pending_push({addr, ts, run.first, run.n, value, rec_part_next, run.color, seq});
+        else
+            occ_retire(run.first, run.n, value);   // (a doomed run's report stays visible: no pending entry or read)
+    }
 }
 /// A samples-passed report the replay has not reached yet (its queue stopped at an event wait): "visible" now, so the game
 /// never reads an older count there in the meantime; an older count still waiting for the slot is not written
@@ -1818,11 +1842,15 @@ void occ_take(NvnState& s, DrawArgs& da, bool plan = false) {   // (plan: plan_r
     const bool color = s.chmask.mask != 0;
     s.occ_color |= color;
     if (s.occ_overflow) return;   // (its count unknown already: no more queries for it)
-    const bool over_run = s.occ_next - s.occ_first >= kOccRun;
-    const bool over_limit = !over_run && s.occ_next >= s.occ_limit;
+    // (stage 5) A draw that joins the run's open query allocates no query: the ring limit stops new queries, not joins.
+    // Mesh draws never join (mesh batches and fallback task batches keep their own scopes).
+    const bool join = !da.mesh && s.occ_batch && s.occ_next > s.occ_first;
+    const bool over_run = s.occ_draws >= kOccRun;
+    const bool over_limit = !join && !over_run && s.occ_next >= s.occ_limit;
     const bool over_color = !over_run && !over_limit && color && !occ_all();
     if (over_run || over_limit || over_color) {
         s.occ_overflow = true;
+        s.occ_batch = false;
         if (log_on) {
             if (over_run) occ_st.doom_run++;   // (the 256-draw limit)
             else if (over_limit) occ_st.doom_limit++;   // (the ring limit)
@@ -1830,10 +1858,11 @@ void occ_take(NvnState& s, DrawArgs& da, bool plan = false) {   // (plan: plan_r
         }
         return;
     }
-    const uint64_t q = s.occ_next++;
+    const uint64_t q = join ? s.occ_next - 1 : s.occ_next++;
+    s.occ_draws++;
     da.occ_pool = occ_pool, da.occ_query = (uint32_t)(q % kOccPool);
-    da.occ_number = q, da.occ_origin = &s, da.occ_issued = false, da.occ_deferred = false;
-    if (occ_host && !plan) occ_part_lo = std::min(occ_part_lo, q), occ_part_hi = std::max(occ_part_hi, q + 1);
+    da.occ_number = q, da.occ_join = join, da.occ_origin = &s, da.occ_issued = false, da.occ_deferred = false;
+    if (!join && occ_host && !plan) occ_part_lo = std::min(occ_part_lo, q), occ_part_hi = std::max(occ_part_hi, q + 1);
 }
 
 /// The next recording slot, begun, for the submission that will signal value
@@ -3744,9 +3773,9 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 logf("vk: mesh draw kind %d: %d %d %d, indirect %#llx count %#llx max %d stride %d", d.kind, d.x, d.y,
                      d.z, (unsigned long long)d.indirect, (unsigned long long)d.count_addr, d.max, d.stride);
             DrawArgs da;
+            da.mesh = true;   // (mesh draws keep their own query scope, never join a batch)
             occ_take(s, da);   // (longshot: RX_VK_OCC_QUERIES)
             if (s.render_enabled && !s.raster_discard) {
-                da.mesh = true;
                 // (DrawMeshTasks(first, count): the count of task workgroups, as Eden draws NVN2's mesh draws; a
                 // first task other than 0 has no Vulkan counterpart)
                 da.groups[0] = d.y, da.groups[1] = 1, da.groups[2] = 1;
@@ -3997,6 +4026,7 @@ void plan_run(PartPlan& plan, const NvnState& s0, const uint64_t* ubo_gen0, cons
         if (plan.n == plan.cuts.size()) plan.cuts.emplace_back();
         PlanCut& c = plan.cuts[plan.n++];
         c.at = at, c.exact = exact, c.pass_open = pass, c.ub_n = ub_n, c.ubo_gen = ug;
+        s.occ_batch = false;   // (split_part ends the pass, closing its batched query)
         std::memcpy(&c.s, &s, sizeof s);
         deferred = 0;   // (split_part flushes the batch before ending the pass)
         parts++, work = 0, pass = false;
@@ -4029,10 +4059,10 @@ void plan_run(PartPlan& plan, const NvnState& s0, const uint64_t* ubo_gen0, cons
         case NOP_WAIT_EVENT: plan.stop = p; return;   // (the replay may stop here: walked again from after it)
         case NOP_SIGNAL_EVENT: case NOP_COPY_B2B: case NOP_COPY_B2T: case NOP_COPY_T2B: case NOP_COPY_T2T:
         case NOP_CLEAR_TEX: case NOP_BARRIER:
-            pass = false;
+            pass = false, s.occ_batch = false;
             break;
         case NOP_REPORT_COUNTER:
-            occ_close(s, (uint32_t)payload<nvn_p_counter>(a, avail).type == NVN_COUNTER_TYPE_SAMPLES_PASSED);
+            occ_close(s, (uint32_t)payload<nvn_p_counter>(a, avail).type == NVN_COUNTER_TYPE_SAMPLES_PASSED, true);
             break;
         case NOP_RESET_COUNTER:
             if (payload<nvn_p_counter>(a, avail).type == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
@@ -4041,7 +4071,7 @@ void plan_run(PartPlan& plan, const NvnState& s0, const uint64_t* ubo_gen0, cons
             }
             break;
         case NOP_CLEAR_BUF:
-            if (payload<nvn_p_clear_buf>(a, avail).size) pass = false;
+            if (payload<nvn_p_clear_buf>(a, avail).size) pass = false, s.occ_batch = false;
             break;
         case NOP_UPDATE_UB: {
             const auto u = payload<nvn_p_update_ub>(a, avail);
@@ -4049,15 +4079,16 @@ void plan_run(PartPlan& plan, const NvnState& s0, const uint64_t* ubo_gen0, cons
             break;
         }
         case NOP_CLEAR_COLOR:   // (one that clears nothing begins no pass: clear_color_target, clear_depth_stencil)
-            if (s.render_enabled && (payload<nvn_p_clear_color>(a, avail).mask & 0xF)) pass = true;
+            if (s.render_enabled && (payload<nvn_p_clear_color>(a, avail).mask & 0xF)) pass = true, s.occ_batch = false;
             break;
         case NOP_CLEAR_DS: {
             const auto c = payload<nvn_p_clear_ds>(a, avail);
-            if (s.render_enabled && (c.depth_mask || c.stencil_mask)) pass = true;
+            if (s.render_enabled && (c.depth_mask || c.stencil_mask)) pass = true, s.occ_batch = false;
             break;
         }
         case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH: {
             DrawArgs da;
+            if (h.op == NOP_DRAW_MESH) da.mesh = true;
             occ_take(s, da, true);
             // The walk assumes a direct fallback draw can be queued. Shader eligibility
             // and resource availability are determined by draw().
@@ -4068,11 +4099,12 @@ void plan_run(PartPlan& plan, const NvnState& s0, const uint64_t* ubo_gen0, cons
             }
             if (queue) deferred++;
             else if (drawn) pass = true;
+            if (drawn) s.occ_batch = h.op == NOP_DRAW_MESH ? false : da.occ_pool != nullptr;
             s.samples_passed += 16;
             break;
         }
         case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT:
-            if (s.render_enabled) pass = false;
+            if (s.render_enabled) pass = false, s.occ_batch = false;
             break;
         default:
             if (fault && h.op == NOP_BIND_TEX) break;   // (=check-fault: the control)
@@ -4116,7 +4148,7 @@ const struct {
     PLAN_FIELD(poly_offset), PLAN_FIELD(blend_color), PLAN_FIELD(restart), PLAN_FIELD(restart_index), PLAN_FIELD(depth_clamp),
     PLAN_FIELD(raster_discard), PLAN_FIELD(render_enabled), PLAN_FIELD(copy_stride), PLAN_FIELD(cs_push), PLAN_FIELD(cs_push_n),
     PLAN_FIELD(samples_passed), PLAN_FIELD(occ_next), PLAN_FIELD(occ_first), PLAN_FIELD(occ_limit), PLAN_FIELD(occ_on),
-    PLAN_FIELD(occ_overflow), PLAN_FIELD(occ_color),
+    PLAN_FIELD(occ_overflow), PLAN_FIELD(occ_color), PLAN_FIELD(occ_draws), PLAN_FIELD(occ_batch),
 };
 #undef PLAN_FIELD
 /// The first thing the planned part's start has other than the replay at it (null: none)
@@ -4407,7 +4439,7 @@ const uint8_t* replay_handle(VkCommandBuffer& cmd, const uint8_t* h, const TurfA
     // queues share; the counter goes on from where the replay here left this state, however this returns
     occ_begin_buffer(state, rec_cur_value, occ_open_oldest(&state));
     struct OccEnd {
-        const NvnState& s;
+        NvnState& s;
         ~OccEnd() { occ_end_buffer(s); }
     } occ_end{state};
     suspend_ok = may_stop;
