@@ -23,8 +23,6 @@ static bool load_at_create = true;
 static bool programs_load_at_create() { return load_at_create; }
 static uint64_t program_cache_stamp() { return 42; }
 static bool pipelines_stamp_ok(uint64_t stamp) { return stamp == 42; }
-static uint64_t spirv_tag_now = 0;
-static uint64_t spirv_module_ids_tag() { return spirv_tag_now; }
 static uint32_t pin_policy_tag_now = 0;
 static uint32_t pipeline_pin_policy_tag() { return pin_policy_tag_now; }
 static std::string built_path;
@@ -68,7 +66,7 @@ static void precompile_warm(void (*progress)(size_t done, size_t total)) {
     }
     precompile_built_write(3, warm_coverage(), preparing);
 }
-#include "cut/start_spirv_warm.inc"
+#include "cut/start_wave64_warm.inc"
 struct Record { unsigned kind; };
 static std::mutex disk_mu;
 static bool disk_on = true;
@@ -137,8 +135,6 @@ static bool is(const std::vector<uint64_t>& got, std::vector<uint64_t> want) {
 }
 
 TEST_CASE("the warm's compute programs and its marker") {
-    spirv_tag_now = 0;
-    pin_policy_tag_now = 0;
     plan_now = {};
     plan_now.keys = {22};
     dev = {VK_DRIVER_ID_AMD_PROPRIETARY, true};
@@ -244,8 +240,6 @@ TEST_CASE("the warm's compute programs and its marker") {
 
 TEST_CASE("a --prepare-shaders run leaves the marker from its warm alone") {
     TempDir tmp;
-    spirv_tag_now = 0;
-    pin_policy_tag_now = 0;
     dev = {VK_DRIVER_ID_AMD_PROPRIETARY, false};
     built_path = tmp / pcache_stamp::kBuiltFile;   // (its name: pcache_stamp.h finished_for reads it by it)
     plan_now = {};
@@ -279,138 +273,6 @@ TEST_CASE("a --prepare-shaders run leaves the marker from its warm alone") {
     CHECK_MESSAGE((there() && precompile_covers_notes()), "a play process left no marker");
 }
 
-TEST_CASE("upgrading or toggling load-time SPIR-V passes re-warms pipelines and carries main's cache") {
-    TempDir tmp;
-    spirv_tag_now = 0;
-    pin_policy_tag_now = 0;
-    const std::string dir = tmp.path.string() + "/";
-    built_path = tmp / pcache_stamp::kBuiltFile;
-    plan_now = {};
-    plan_now.keys = {22};
-    preparing = false;
-
-    // Simulate a prepared cache from main (spirv_module_ids_tag() == 0).
-    spirv_tag_now = 0;
-    precompile_built_write(3, plan_now.coverage(), true);
-    REQUIRE(pcache_stamp::write(dir, pipeline_cache_stamp()));
-    write_file(dir + pcache_stamp::kMainFile, "main-pipelines", 14);
-    CHECK(precompile_covers_notes());
-    CHECK(pcache_stamp::finished_for(dir, 42));
-
-    // Upgrading to a build with active load-time SPIR-V passes invalidates .built
-    // (forcing one-time precompile_warm before the title screen) while carrying main's
-    // pipeline cache file rather than dropping unchanged pipelines.
-    constexpr uint64_t kTagA = 0x53505256000000A1ull;
-    constexpr uint64_t kTagB = 0x53505256000000B2ull;
-    spirv_tag_now = kTagA;
-    CHECK_FALSE(precompile_covers_notes());
-    const pcache_stamp::Dropped carried = pcache_stamp::check(dir, pipeline_cache_stamp(), pipeline_cache_stamp_ok);
-    CHECK((carried.carried && carried.files == 0 && carried.base == 14));
-    uint64_t stamp_now = 0;
-    CHECK((pcache_stamp::read(dir, &stamp_now) && stamp_now == (42ull ^ kTagA)));
-
-    // After precompile_warm completes, .built stores pipeline_cache_stamp() and covers notes again.
-    precompile_built_write(3, plan_now.coverage(), true);
-    CHECK(precompile_covers_notes());
-    CHECK(pcache_stamp::finished_for(dir, 42ull ^ kTagA));
-
-    // Changing the pass tag (or being in a build with all passes off) invalidates .built again.
-    spirv_tag_now = kTagB;
-    CHECK_FALSE(precompile_covers_notes());
-    spirv_tag_now = 0;
-    CHECK_FALSE(precompile_covers_notes());
-}
-
-TEST_CASE("start mode warms SPIR-V-rewritten pipelines (including mesh fallback) with bounded memory before preload") {
-    TempDir tmp;
-    built_path = tmp / pcache_stamp::kBuiltFile;
-    plan_now = {};
-    plan_now.keys = {22};
-    preparing = false;
-    files_unused = false;
-    pcache_dropped = false;
-    pcache_file_rejected = false;
-    stopped_now = false;
-    warm_stops_midway = false;
-    warm_run_calls = 0;
-    start_measure_resets = 0;
-    warm_progress_done = warm_progress_total = 0;
-    const auto capture_progress = [](size_t d, size_t t) { warm_progress_done = d, warm_progress_total = t; };
-
-    // 1. Main parity (spirv_module_ids_tag() == 0 and pipeline_pin_policy_tag() == 0): start mode does not warm and
-    //    warm_takes_fallback stays false.
-    load_at_create = false;
-    dev = {0, true};   // fallback GPU (e.g. RADV RX 580)
-    spirv_tag_now = 0;
-    pin_policy_tag_now = 0;
-    CHECK(is(warm_keys(), {22}));
-    CHECK_FALSE(precompile_warm_for_start(capture_progress));
-    CHECK((warm_run_calls == 0 && start_measure_resets == 0));
-
-    // 2. Simulate main's prepared .built marker, then upgrade to active load-time SPIR-V passes in start mode
-    //    (longshot_load_start.txt present).
-    precompile_built_write(3, plan_now.coverage(), true);
-    CHECK(precompile_covers_notes());
-    constexpr uint64_t kTag = 0x53505256000000A1ull;
-    spirv_tag_now = kTag;
-    CHECK_FALSE(precompile_covers_notes());
-
-    // Start mode with active SPIR-V passes must warm mesh-fallback compute stages too so a 16 GB brake cannot leave
-    // rewritten fallback stages to compile during play.
-    const std::vector<uint64_t> expected_with_fallback{22, 54, 55, 77};
-    CHECK(warm_keys() == expected_with_fallback);
-    start_note_refs_kept.kept = 7;
-    CHECK(precompile_warm_for_start(capture_progress));
-    CHECK(warm_run_calls == 1);
-    CHECK(start_measure_resets == 1);
-    CHECK(start_note_refs_kept.kept == 0);
-    // Progress bar must stay strictly under 100% until start's second pass finishes.
-    CHECK((warm_progress_done == 10 && warm_progress_total == 11));
-    CHECK(precompile_covers_notes());
-
-    // 3. Second start in start mode finds the updated .built marker and skips bounded warm.
-    CHECK_FALSE(precompile_warm_for_start(capture_progress));
-    CHECK((warm_run_calls == 1 && start_measure_resets == 1));
-
-    // 4. Driver update rejecting pcache removes stale .built and re-warms.
-    pcache_file_rejected = true;
-    CHECK(precompile_warm_for_start(capture_progress));
-    CHECK((warm_run_calls == 2 && start_measure_resets == 2));
-    pcache_file_rejected = false;
-
-    // 5. Window closed mid-warm stops cleanly without resetting start's memory baseline.
-    std::filesystem::remove(built_path);
-    warm_stops_midway = true;
-    CHECK_FALSE(precompile_warm_for_start(capture_progress));
-    CHECK((warm_run_calls == 3 && start_measure_resets == 2 && stopped_now));
-    warm_stops_midway = false;
-    stopped_now = false;
-
-    // 6. MoltenVK (pcache_files_unused), --prepare-shaders, and create-mode fallthrough skip start_needs_spirv_warm.
-    files_unused = true;
-    CHECK_FALSE(precompile_warm_for_start(capture_progress));
-    files_unused = false;
-    preparing = true;
-    CHECK_FALSE(precompile_warm_for_start(capture_progress));
-    preparing = false;
-    load_at_create = true;
-    CHECK(is(warm_keys(), {22}));
-    CHECK_FALSE(precompile_warm_for_start(capture_progress));
-    CHECK(warm_run_calls == 3);
-
-    // 7. A twice-crashed warm (ended_inside >= 2) writes ComputePlan::every without kFallbackWarmed; start mode must
-    //    accept it on the 3rd launch so it does not loop forever, while a Builder still requires kFallbackWarmed.
-    load_at_create = false;
-    plan_now.all = true;
-    precompile_built_write(3, plan_now.coverage());
-    CHECK(precompile_covers_notes());
-    preparing = true;
-    CHECK_FALSE(precompile_covers_notes());
-    preparing = false;
-    load_at_create = true;
-    spirv_tag_now = 0;
-}
-
 TEST_CASE("preparation marker carries the effective pinning policy tag") {
     TempDir tmp;
     built_path = tmp / pcache_stamp::kBuiltFile;
@@ -421,7 +283,6 @@ TEST_CASE("preparation marker carries the effective pinning policy tag") {
     pcache_file_rejected = false;
     stopped_now = false;
     preparing = false;
-    spirv_tag_now = 0;
     pin_policy_tag_now = 0;
     plan_now = {};
     plan_now.keys = {22};
@@ -467,7 +328,7 @@ TEST_CASE("start mode warms when only a non-legacy pin policy tag is active") {
     built_path = tmp / pcache_stamp::kBuiltFile;
     plan_now = {};
     plan_now.keys = {22};
-    dev = {0, true};   // fallback GPU: fragment unpinning adds no fallback compute stages when SPIR-V passes are off
+    dev = {0, true};   // fallback GPU: fragment unpinning adds no fallback compute stages
     load_at_create = false;
     preparing = false;
     files_unused = false;
@@ -478,16 +339,15 @@ TEST_CASE("start mode warms when only a non-legacy pin policy tag is active") {
     warm_run_calls = 0;
     start_measure_resets = 0;
     warm_progress_done = warm_progress_total = 0;
-    spirv_tag_now = 0;
     pin_policy_tag_now = 0;
     const auto capture_progress = [](size_t d, size_t t) { warm_progress_done = d, warm_progress_total = t; };
 
-    // 1. No SPIR-V pass tag and legacy pin policy: start mode does not warm.
+    // 1. Legacy pin policy: start mode does not warm.
     CHECK(is(warm_keys(), {22}));
     CHECK_FALSE(precompile_warm_for_start(capture_progress));
     CHECK((warm_run_calls == 0 && start_measure_resets == 0));
 
-    // 2. A legacy prepared marker, then fragment Wave64 becomes the effective policy only (spirv tag still 0).
+    // 2. A legacy prepared marker, then fragment Wave64 becomes the effective policy.
     precompile_built_write(3, plan_now.coverage(), true);
     CHECK(precompile_covers_notes());
     constexpr uint32_t kPinFrag = 0x12u;
@@ -514,8 +374,7 @@ TEST_CASE("start mode warms when only a non-legacy pin policy tag is active") {
     CHECK((warm_run_calls == 2 && start_measure_resets == 2));
     CHECK(precompile_covers_notes());
 
-    // 5. Returning to the legacy policy invalidates the tagged marker; with no SPIR-V passes either, start mode is main's
-    //    no-warm path again.
+    // 5. Returning to the legacy policy invalidates the tagged marker; start mode is main's no-warm path again.
     pin_policy_tag_now = 0;
     CHECK_FALSE(precompile_covers_notes());
     CHECK_FALSE(precompile_warm_for_start(capture_progress));

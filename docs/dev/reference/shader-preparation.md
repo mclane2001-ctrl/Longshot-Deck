@@ -182,44 +182,6 @@ renderers or a writer started without this record create an empty marker for eac
 The supervisor accepts an absent marker or the exact five bytes `LSJ1+`. Any other marker, an incomplete line or
 exit status 7 (a journal or marker error) prevents it from blaming a program for the failure.
 
-## Lossless load-time SPIR-V passes and cache stamps
-
-Game shader modules pass through a fixed chain of plain-C++ lossless SPIR-V rewrite passes inside
-`gpu/vk/vk_draw.cpp` (`extern_guarded_shader_module`) immediately before `vkCreateShaderModule`. On Linux Mesa RADV
-(`device_policy.h`) the default policy enables `spirv_load_passes`, `spirv_page_coalesce = 4` and `froxel_gi_opt = 1`;
-other drivers leave them off and keep `spirv_module_ids_tag() == 0` and unchanged pipeline caches. These defaults are
-policy fields with no `RX_VK_*` switch rows or environment overrides in this branch:
-
-1. `spirv_subg_elim.h` — vacuous uniform-subgroup op elimination in compute entry blocks.
-2. `spirv_lds_scalar.h` — promotion of provably thread-private Workgroup arrays to Function variables.
-3. `spirv_page_coalesce.h` — 64-bit guest page-table walk coalescing across stages (minimum 4 eliminated walks).
-4. `spirv_fog_raymarch.h` / `spirv_fog_temporal.h` — volumetric fog raymarch LDS hoisting, achromatic fast path, and
-the lossless period-0 depth sentinel fill-and-break. Temporal checkerboard reprojection is not enabled: the period is
-fixed at 0, so `spirv_fog_temporal::rewrite` only takes its sentinel path.
-5. `spirv_froxel_gi_opt.h` — bit-exact 4 KB page-translation cache (mode 1 only; the approximate Half-Z mode 2 is not
-reachable from this branch's policy).
-6. `spirv_misc_gpu_opt.h` — cubemap SH LDS reduction, fog composite, SMAA Pass 1, fluid PDE, and wind tile AABB
-culling.
-
-Approximate or rounding-changing modes (FMA relaxation, shadow PCF early-outs, fog temporal reprojection) are not
-ported and cannot be enabled at runtime. Each enabled pass verifies its expected SPIR-V shape and returns false on
-malformed or unsupported input, leaving the module unchanged for the next pass.
-
-Because these passes run at module creation rather than translation time, `longshot_programs.bin` and
-`LONGSHOT_SHADER_STAMP` stay unchanged. Every active pass mixes its `kModuleIdsTag` and mode (along with the shared
-`spirv_pass_common::kModuleIdsTag`) into `spirv_module_ids_tag()`, which `pipeline_cache_stamp()` XORs onto
-`program_cache_stamp()`. Changing a pass, its mode, or its tag therefore invalidates `longshot_module_ids.bin`,
-`longshot_pipelines.bin.built`, the prediction sample/keys and the pipeline cache stamp (keeping `longshot_pipelines.bin`
-carried within `pcache_stamp.h`'s size bound) and triggers a one-time bounded warm (`precompile_warm_for_start` in
-`start` mode, or `precompile_warm` in `create` / `--prepare-shaders` mode) without re-translating
-`longshot_programs.bin`. If the driver fails or faults during `vkCreateShaderModule` on a rewritten shader module,
-`extern_guarded_shader_module` retries once with the original unrewritten SPIR-V words (opening a second journal entry
-when running under `--prepare-shaders`). In-process faults caught by the renderer (including pipeline-creation faults,
-which do not retry at module creation) record `<vendor> <driver> <program key> pass=<tag>` in
-`longshot_driver_faults.txt` so disabling the pass or changing its tag tries the program again; plain three-field
-fault lines still apply regardless of pass tag, and lines written by the `--prepare-shaders` supervisor after a hard
-process crash or hang carry no `pass=<tag>`.
-
 ## Fragment Wave64 unpinning policy
 
 This branch also carries a fragment-only port of upstream PR #4311. On Mesa RADV RDNA 2/3/4 (`device_policy.h`
@@ -227,17 +189,16 @@ This branch also carries a fragment-only port of upstream PR #4311. On Mesa RADV
 `kFragMaxPhis = 620` Phis skip the 32-lane pin (`wave64_policy.h` `frag_unpin`, `vk_draw.cpp radv_frag_wave64_unpin`);
 `build_graphics` keeps `pin_subgroup` for every other stage and for all compute stages. The policy is off on GCN/Vega,
 RDNA 1, AMD's Windows driver, AMDVLK, and NVIDIA/Intel. There is no `RX_VK_*` switch or environment override in this
-branch: the policy default is the A/B control and the single port commit reverts independently of PR #4313.
+branch: the policy default is the A/B control and the single port commit reverts independently of the rest of the branch.
 
 Compute-shader Wave64 unpinning is not enabled: `compute_pin_needed` and `compute_pin.h` keep their existing pinning rules,
-and no compute module-ID scan flags are added. The dependency fix from the earlier audit (`e0dab6a6c`) is compute-only
-(post-promotion fog module) and is not required for fragment stages.
+and no compute module-ID scan flags are added.
 
 `pipeline_pin_policy_tag()` (`wave64_policy.h` `pin_policy_tag`, revision `kPolicyRev`) returns a non-zero tag when the
 effective fragment/compute pinning policy differs from the legacy default. `precompile_built_write` encodes the tag into
 the `.built` coverage word (`encode_coverage`) and `precompile_covers_notes` requires it to match (`coverage_matches`), so
 upgrading from or reverting to the legacy policy invalidates the marker and runs the one-time bounded warm
-(`start_needs_spirv_warm` also accepts a non-zero pin policy tag, and `warmed_stamp` folds it into the stage library
+(`start_needs_wave64_warm` also accepts a non-zero pin policy tag, and `warmed_stamp` folds it into the stage library
 stamp). `vk_rt_lit.cpp` recomputes `words`, `phis`, `calls`, and `lane_free` after patching a fragment module so the RT-lit
 variants that add subgroup operations stay pinned.
 

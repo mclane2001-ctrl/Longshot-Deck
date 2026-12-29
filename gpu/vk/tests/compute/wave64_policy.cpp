@@ -226,8 +226,8 @@ TEST_CASE("renderer, device policy, RT patching, and docs wiring for fragment-on
     CHECK_FALSE(src_has(src_block(draw, "bool compute_pin_needed(const Program& p) {"), "wave64"));
 
     // Start-mode warm and .built coverage versioned by pipeline_pin_policy_tag().
-    const std::string start_fn = src_block(draw, "static bool start_needs_spirv_warm() {");
-    CHECK(src_has(start_fn, "spirv_module_ids_tag() != 0 || pipeline_pin_policy_tag() != 0"));
+    const std::string start_fn = src_block(draw, "static bool start_needs_wave64_warm() {");
+    CHECK(src_has(start_fn, "pipeline_pin_policy_tag() != 0u"));
     CHECK(src_has(src_block(draw, "uint64_t warmed_stamp("), "pipeline_pin_policy_tag()"));
     CHECK(src_has(src_block(draw, "void precompile_built_write("), "wave64_policy::encode_coverage("));
     CHECK(src_has(src_block(draw, "bool precompile_covers_notes() {"), "wave64_policy::coverage_matches("));

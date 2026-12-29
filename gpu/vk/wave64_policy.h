@@ -31,9 +31,8 @@ struct FragInfo {
 };
 
 /// Whether a fragment stage should skip the 32-lane subgroup pin and run native Wave64 (enabled: dev.policy.frag_wave64).
-/// The metrics are the translated stage's (Stage::words/phis/lane_free) before #4313's load-time fragment passes run:
-/// those passes add no subgroup operations (lane_free stays conservative), while their small word/Phi changes are not
-/// reflected in these limits.
+/// The metrics are the translated stage's (Stage::words/phis/lane_free) as translated, before vkCreateShaderModule:
+/// no load-time fragment SPIR-V pass changes them before this check.
 inline bool frag_unpin(bool enabled, const FragInfo& f) {
     if (!enabled) return false;
     if (!f.lane_free || f.sees_lanes) return false;
