@@ -594,7 +594,15 @@ parts = [{block = "uint64_t pipeline_cache_stamp() {"}, {block = "bool pipeline_
 
 [[warm_built.mutant]]
 name = "a play warm of every compute program covers a Builder that builds the fallback's stages"
-replace = [["!(env_on(\"LONGSHOT_PREPARE_ONLY\") && warm_takes_fallback())", "true"]]
+replace = [["env_on(\"LONGSHOT_PREPARE_ONLY\") && warm_takes_fallback()", "false"]]
+
+[[warm_built.mutant]]
+name = "the marker writer drops effective pinning policy"
+replace = [["wave64_policy::encode_coverage(compute_coverage, pipeline_pin_policy_tag())", "compute_coverage"]]
+
+[[warm_built.mutant]]
+name = "the marker reader ignores effective pinning policy"
+replace = [["env_on(\"LONGSHOT_PREPARE_ONLY\"), pipeline_pin_policy_tag(),", "env_on(\"LONGSHOT_PREPARE_ONLY\"), 0u,"]]
 
 [[warm_built.mutant]]
 name = "every writer leaves the marker in a --prepare-shaders run"
@@ -630,11 +638,15 @@ replace = [["programs_start_measure(true);", ""]]
 
 [[start_spirv_warm.mutant]]
 name = "start mode runs bounded SPIR-V warm when pcache files are unused"
-replace = [["&&\n           !pcache_files_unused();", ";"]]
+replace = [["&& !pcache_files_unused();", ";"]]
 
 [[start_spirv_warm.mutant]]
 name = "start mode runs bounded SPIR-V warm when all SPIR-V passes are off"
-replace = [["&& spirv_module_ids_tag() != 0", ""]]
+replace = [["(spirv_module_ids_tag() != 0 || pipeline_pin_policy_tag() != 0)", "(pipeline_pin_policy_tag() != 0)"]]
+
+[[start_spirv_warm.mutant]]
+name = "start mode ignores the pin policy tag for bounded warm"
+replace = [["(spirv_module_ids_tag() != 0 || pipeline_pin_policy_tag() != 0)", "(spirv_module_ids_tag() != 0)"]]
 
 [[start_spirv_warm.mutant]]
 name = "start mode keeps stale marker after rejected pipeline cache"

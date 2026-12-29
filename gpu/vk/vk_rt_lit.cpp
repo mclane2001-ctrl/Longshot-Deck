@@ -15,12 +15,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "coat_view.h"   // (kFades)
+#include "fallback_lanes.h"
+#include "fallback_size_policy.h"
 #include "vk_coat.h"
 #include "vk_internal.h"
 #include "vk_jobs.h"
@@ -116,6 +119,14 @@ std::unique_ptr<Program> make(const Program& plain, int bits) {
         }
         st.module = ok ? make_module(*words, plain.key, nullptr) : VK_NULL_HANDLE;
         ok = ok && st.module != VK_NULL_HANDLE;
+        // (recompute SPIR-V metadata on the patched fragment module: rt_refl_lookup.frag adds subgroup ballots/quad swaps
+        // and both patches change word/Phi counts, so wave64_policy must never inherit the unpatched stage's flags)
+        if (k == fragment && ok) {
+            st.words = (uint32_t)std::min<size_t>(code.size(), UINT32_MAX);
+            st.phis = fallback_size::spirv_phis(code.data(), code.size());
+            st.calls = fallback_size::spirv_calls(code.data(), code.size());
+            st.lane_free = fallback_lanes::spirv_lane_free(code.data(), code.size());
+        }
         st.code_at = 0, st.code_words = 0;   // (its module stays: nothing lets it go or makes it again)
     }
     if (!ok) {

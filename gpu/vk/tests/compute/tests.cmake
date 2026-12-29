@@ -4,3 +4,4 @@ ls_test(compute_gate OPTIMIZE SOURCES compute_gate.cpp DEFINES _CRT_SECURE_NO_WA
 ls_test(compute_pin SOURCES compute_pin.cpp WARN)
 ls_test(compute_warm_apart SOURCES compute_warm_apart.cpp CUTS warm_computes_apart WARN)
 ls_test(compute_source OPTIMIZE SOURCES compute_source.cpp)
+ls_test(wave64_policy SOURCES wave64_policy.cpp CUTS wave64_policy WARN)

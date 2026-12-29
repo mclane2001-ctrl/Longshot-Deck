@@ -4,3 +4,44 @@
 [warm_computes_apart]
 source = "gpu/vk/vk_draw.cpp"
 block = "size_t warm_computes_apart(const std::function<void(size_t done, size_t total)>& progress, const std::function<void(Program&)>& warm,\n"
+
+# (the fragment-only Wave64 port: the policy header, whole, so its checks run against mutants of the limits and tags)
+[wave64_policy]
+source = "gpu/vk/wave64_policy.h"
+whole = true
+
+[[wave64_policy.mutant]]
+name = "fragment unpinning ignores the SPIR-V word limit"
+replace = [["if (f.words == 0u || f.words > kFragMaxWords) return false;", "if (f.words == 0u) return false;"]]
+
+[[wave64_policy.mutant]]
+name = "fragment unpinning ignores the phi limit"
+replace = [["if (f.phis > kFragMaxPhis) return false;", "if (false) return false;"]]
+
+[[wave64_policy.mutant]]
+name = "fragment unpinning ignores lane dependence"
+replace = [["if (!f.lane_free || f.sees_lanes) return false;", "if (false) return false;"]]
+
+[[wave64_policy.mutant]]
+name = "fragment unpinning accepts unscanned stages"
+replace = [["if (f.words == 0u || f.words > kFragMaxWords) return false;", "if (f.words > kFragMaxWords) return false;"]]
+
+[[wave64_policy.mutant]]
+name = "effective policy tag ignores fragment unpinning"
+replace = [["frag_wave64 ? 1u : 0u", "0u"]]
+
+[[wave64_policy.mutant]]
+name = "effective policy tag ignores the compute pin setting"
+replace = [["const uint32_t eff_comp = (is_lanes || (is_auto && intel_mesa)) ? 2u : 0u;", "const uint32_t eff_comp = 0u;"]]
+
+[[wave64_policy.mutant]]
+name = "coverage accepts legacy marker with a non-legacy policy"
+replace = [["if (magic == kCoveragePolicyMagic && tag != 0u) return false;", ""]]
+
+[[wave64_policy.mutant]]
+name = "coverage ignores policy tag mismatch"
+replace = [["if ((uint32_t)((rec_cov >> kCoverageTagShift) & kCoverageTagMask) != (want_policy_tag & kCoverageTagMask)) return false;", ""]]
+
+[[wave64_policy.mutant]]
+name = "coverage encoder drops the policy tag"
+replace = [["if (policy_tag == 0u) return raw_coverage;", "return raw_coverage;"]]

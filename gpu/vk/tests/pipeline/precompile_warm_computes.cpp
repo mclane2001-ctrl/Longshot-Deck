@@ -5,6 +5,7 @@
 #include "gpu/vk/pcache_stamp.h"
 #include "gpu/vk/start_steps.h"
 #include "gpu/vk/warm_bounded.h"
+#include "gpu/vk/wave64_policy.h"
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -24,6 +25,8 @@ static uint64_t program_cache_stamp() { return 42; }
 static bool pipelines_stamp_ok(uint64_t stamp) { return stamp == 42; }
 static uint64_t spirv_tag_now = 0;
 static uint64_t spirv_module_ids_tag() { return spirv_tag_now; }
+static uint32_t pin_policy_tag_now = 0;
+static uint32_t pipeline_pin_policy_tag() { return pin_policy_tag_now; }
 static std::string built_path;
 static std::string precompile_built_path() { return built_path; }
 static bool env_on(const char* name) { return preparing && std::string_view(name) == "LONGSHOT_PREPARE_ONLY"; }
@@ -134,6 +137,8 @@ static bool is(const std::vector<uint64_t>& got, std::vector<uint64_t> want) {
 }
 
 TEST_CASE("the warm's compute programs and its marker") {
+    spirv_tag_now = 0;
+    pin_policy_tag_now = 0;
     plan_now = {};
     plan_now.keys = {22};
     dev = {VK_DRIVER_ID_AMD_PROPRIETARY, true};
@@ -239,6 +244,8 @@ TEST_CASE("the warm's compute programs and its marker") {
 
 TEST_CASE("a --prepare-shaders run leaves the marker from its warm alone") {
     TempDir tmp;
+    spirv_tag_now = 0;
+    pin_policy_tag_now = 0;
     dev = {VK_DRIVER_ID_AMD_PROPRIETARY, false};
     built_path = tmp / pcache_stamp::kBuiltFile;   // (its name: pcache_stamp.h finished_for reads it by it)
     plan_now = {};
@@ -274,6 +281,8 @@ TEST_CASE("a --prepare-shaders run leaves the marker from its warm alone") {
 
 TEST_CASE("upgrading or toggling load-time SPIR-V passes re-warms pipelines and carries main's cache") {
     TempDir tmp;
+    spirv_tag_now = 0;
+    pin_policy_tag_now = 0;
     const std::string dir = tmp.path.string() + "/";
     built_path = tmp / pcache_stamp::kBuiltFile;
     plan_now = {};
@@ -328,10 +337,12 @@ TEST_CASE("start mode warms SPIR-V-rewritten pipelines (including mesh fallback)
     warm_progress_done = warm_progress_total = 0;
     const auto capture_progress = [](size_t d, size_t t) { warm_progress_done = d, warm_progress_total = t; };
 
-    // 1. Main parity (spirv_module_ids_tag() == 0): start mode does not warm and warm_takes_fallback stays false.
+    // 1. Main parity (spirv_module_ids_tag() == 0 and pipeline_pin_policy_tag() == 0): start mode does not warm and
+    //    warm_takes_fallback stays false.
     load_at_create = false;
     dev = {0, true};   // fallback GPU (e.g. RADV RX 580)
     spirv_tag_now = 0;
+    pin_policy_tag_now = 0;
     CHECK(is(warm_keys(), {22}));
     CHECK_FALSE(precompile_warm_for_start(capture_progress));
     CHECK((warm_run_calls == 0 && start_measure_resets == 0));
@@ -398,4 +409,115 @@ TEST_CASE("start mode warms SPIR-V-rewritten pipelines (including mesh fallback)
     preparing = false;
     load_at_create = true;
     spirv_tag_now = 0;
+}
+
+TEST_CASE("preparation marker carries the effective pinning policy tag") {
+    TempDir tmp;
+    built_path = tmp / pcache_stamp::kBuiltFile;
+    dev = {VK_DRIVER_ID_AMD_PROPRIETARY, false};
+    load_at_create = true;
+    files_unused = false;
+    pcache_dropped = false;
+    pcache_file_rejected = false;
+    stopped_now = false;
+    preparing = false;
+    spirv_tag_now = 0;
+    pin_policy_tag_now = 0;
+    plan_now = {};
+    plan_now.keys = {22};
+
+    precompile_built_write(3, plan_now.coverage(), true);
+    CHECK(precompile_covers_notes());
+
+    constexpr uint32_t kPinFrag = 0x12u;   // policy_rev 1, fragment Wave64, compute Auto/All
+    pin_policy_tag_now = kPinFrag;
+    CHECK_FALSE(precompile_covers_notes());
+    precompile_built_write(3, plan_now.coverage(), true);
+    CHECK(precompile_covers_notes());
+
+    uint64_t rec[5]{};
+    {
+        FILE* f = std::fopen(built_path.c_str(), "rb");
+        REQUIRE(f != nullptr);
+        CHECK(std::fread(rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+    }
+    CHECK(rec[2] == wave64_policy::encode_coverage(plan_now.coverage(), kPinFrag));
+
+    // (turning the policy off rejects the tagged marker)
+    pin_policy_tag_now = 0;
+    CHECK_FALSE(precompile_covers_notes());
+
+    // (on the mesh fallback, the policy-tagged Builder marker still needs the fallback bit)
+    dev = {0, true};
+    preparing = true;
+    plan_now = {};
+    plan_now.keys = {22};
+    pin_policy_tag_now = 0x16u;   // policy_rev 1, fragment Wave64, compute Lanes
+    precompile_built_write(3, plan_now.coverage());
+    CHECK_FALSE(precompile_covers_notes());
+    precompile_built_write(3, warm_coverage(), true);
+    CHECK_MESSAGE(precompile_covers_notes(), "the Builder's policy-tagged marker with the fallback's stages did not cover it");
+    preparing = false;
+    CHECK_MESSAGE(precompile_covers_notes(), "play did not take a Builder's policy-tagged marker with the fallback's stages");
+}
+
+TEST_CASE("start mode warms when only a non-legacy pin policy tag is active") {
+    TempDir tmp;
+    built_path = tmp / pcache_stamp::kBuiltFile;
+    plan_now = {};
+    plan_now.keys = {22};
+    dev = {0, true};   // fallback GPU: fragment unpinning adds no fallback compute stages when SPIR-V passes are off
+    load_at_create = false;
+    preparing = false;
+    files_unused = false;
+    pcache_dropped = false;
+    pcache_file_rejected = false;
+    stopped_now = false;
+    warm_stops_midway = false;
+    warm_run_calls = 0;
+    start_measure_resets = 0;
+    warm_progress_done = warm_progress_total = 0;
+    spirv_tag_now = 0;
+    pin_policy_tag_now = 0;
+    const auto capture_progress = [](size_t d, size_t t) { warm_progress_done = d, warm_progress_total = t; };
+
+    // 1. No SPIR-V pass tag and legacy pin policy: start mode does not warm.
+    CHECK(is(warm_keys(), {22}));
+    CHECK_FALSE(precompile_warm_for_start(capture_progress));
+    CHECK((warm_run_calls == 0 && start_measure_resets == 0));
+
+    // 2. A legacy prepared marker, then fragment Wave64 becomes the effective policy only (spirv tag still 0).
+    precompile_built_write(3, plan_now.coverage(), true);
+    CHECK(precompile_covers_notes());
+    constexpr uint32_t kPinFrag = 0x12u;
+    constexpr uint32_t kPinFragLanes = 0x16u;
+    pin_policy_tag_now = kPinFrag;
+    CHECK_FALSE(precompile_covers_notes());
+    CHECK(is(warm_keys(), {22}));
+    start_note_refs_kept.kept = 7;
+    CHECK(precompile_warm_for_start(capture_progress));
+    CHECK(warm_run_calls == 1);
+    CHECK(start_measure_resets == 1);
+    CHECK(start_note_refs_kept.kept == 0);
+    CHECK((warm_progress_done == 10 && warm_progress_total == 11));
+    CHECK(precompile_covers_notes());
+
+    // 3. Second start finds the policy-tagged marker and skips bounded warm.
+    CHECK_FALSE(precompile_warm_for_start(capture_progress));
+    CHECK((warm_run_calls == 1 && start_measure_resets == 1));
+
+    // 4. Changing the effective compute pin setting changes the policy tag and re-warms once.
+    pin_policy_tag_now = kPinFragLanes;
+    CHECK_FALSE(precompile_covers_notes());
+    CHECK(precompile_warm_for_start(capture_progress));
+    CHECK((warm_run_calls == 2 && start_measure_resets == 2));
+    CHECK(precompile_covers_notes());
+
+    // 5. Returning to the legacy policy invalidates the tagged marker; with no SPIR-V passes either, start mode is main's
+    //    no-warm path again.
+    pin_policy_tag_now = 0;
+    CHECK_FALSE(precompile_covers_notes());
+    CHECK_FALSE(precompile_warm_for_start(capture_progress));
+    CHECK((warm_run_calls == 2 && start_measure_resets == 2));
 }

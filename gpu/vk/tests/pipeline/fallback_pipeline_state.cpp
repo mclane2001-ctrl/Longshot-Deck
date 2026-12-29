@@ -63,6 +63,7 @@ struct {
 } dev;
 void logf(const char*, ...) {}
 void pin_subgroup(VkPipelineShaderStageCreateInfo&) {}
+bool radv_frag_wave64_unpin(const Stage&) { return false; }
 thread_local VkShaderModule rt_xfb_vertex = VK_NULL_HANDLE;   // (the ray tracing's transform feedback capture: unset here)
 thread_local VkResult build_graphics_result = VK_SUCCESS;     // (vk_draw.cpp: what the last build came to, for the warm)
 VkFormat vertex_format(int fmt) { return fmt == 1 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_UNDEFINED; }

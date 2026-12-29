@@ -220,6 +220,27 @@ which do not retry at module creation) record `<vendor> <driver> <program key> p
 fault lines still apply regardless of pass tag, and lines written by the `--prepare-shaders` supervisor after a hard
 process crash or hang carry no `pass=<tag>`.
 
+## Fragment Wave64 unpinning policy
+
+This branch also carries a fragment-only port of upstream PR #4311. On Mesa RADV RDNA 2/3/4 (`device_policy.h`
+`frag_wave64`), subgroup-free fragment stages with at most `kFragMaxWords = 27000` SPIR-V words and at most
+`kFragMaxPhis = 620` Phis skip the 32-lane pin (`wave64_policy.h` `frag_unpin`, `vk_draw.cpp radv_frag_wave64_unpin`);
+`build_graphics` keeps `pin_subgroup` for every other stage and for all compute stages. The policy is off on GCN/Vega,
+RDNA 1, AMD's Windows driver, AMDVLK, and NVIDIA/Intel. There is no `RX_VK_*` switch or environment override in this
+branch: the policy default is the A/B control and the single port commit reverts independently of PR #4313.
+
+Compute-shader Wave64 unpinning is not enabled: `compute_pin_needed` and `compute_pin.h` keep their existing pinning rules,
+and no compute module-ID scan flags are added. The dependency fix from the earlier audit (`e0dab6a6c`) is compute-only
+(post-promotion fog module) and is not required for fragment stages.
+
+`pipeline_pin_policy_tag()` (`wave64_policy.h` `pin_policy_tag`, revision `kPolicyRev`) returns a non-zero tag when the
+effective fragment/compute pinning policy differs from the legacy default. `precompile_built_write` encodes the tag into
+the `.built` coverage word (`encode_coverage`) and `precompile_covers_notes` requires it to match (`coverage_matches`), so
+upgrading from or reverting to the legacy policy invalidates the marker and runs the one-time bounded warm
+(`start_needs_spirv_warm` also accepts a non-zero pin policy tag, and `warmed_stamp` folds it into the stage library
+stamp). `vk_rt_lit.cpp` recomputes `words`, `phis`, `calls`, and `lane_free` after patching a fragment module so the RT-lit
+variants that add subgroup operations stay pinned.
+
 ## The run's arguments and exit statuses
 
 The supervisor's arguments reach the renderer as switches (`host/prepare_args.h`), as `--compile-shaders` does:

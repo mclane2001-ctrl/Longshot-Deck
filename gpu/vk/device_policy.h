@@ -826,6 +826,11 @@ struct DevicePolicy {
     // RX_VK_BC_LEVELS mip grouping. Unchecked drivers (AMDVLK, Intel's, NVK and the rest) stay at one layer a run.
     // RX_VK_BC_SMALL_LAYERS (1-8, read at the site; set, it replaces this). Read (vk_texture.cpp bc_small_layers)
     bool bc_small_runs = false;
+    // Mesa RADV on RDNA 2/3/4: unpin subgroup-free fragment stages (<= 27000 SPIR-V words, <= 620 Phis) from 32 lanes so RADV
+    // runs native Wave64 for up to 2x SIMD occupancy (wave64_policy.h, vk_draw.cpp radv_frag_wave64_unpin). Off on GCN/Vega
+    // (cannot pin to 32 lanes), RDNA 1 (unmeasured), and other drivers. This fragment-only port has no switch or environment
+    // override: the policy default is the A/B control and the whole port commit reverts independently. Read (vk_draw.cpp)
+    bool frag_wave64 = false;
     // Load-time lossless SPIR-V passes before vkCreateShaderModule (spirv_subg_elim, spirv_lds_scalar,
     // spirv_fog_raymarch/sentinel, spirv_misc_gpu_opt): default on for Linux Mesa RADV (measured +3.0% to +6.3% on
     // Steam Deck LCD and +1.6% to +2.4% on RX 580), off on NVIDIA and unmeasured drivers. Read (vk_draw.cpp)
@@ -1032,6 +1037,8 @@ inline DevicePolicy device_policy(const DeviceFacts& f) {
     p.pcache_small_pc = !f.windows && f.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
                         pcache_load::no_room((uint32_t)(f.ram >> 20), pcache_load::kFileMb);
     p.bc_small_runs = f.radv() || f.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY || f.amd_win();
+    const bool radv_rdna2_plus = f.radv() && (f.rdna2() || f.rdna3() || f.rdna4());
+    p.frag_wave64 = radv_rdna2_plus;
     p.spirv_load_passes = f.radv();
     p.spirv_page_coalesce = f.radv() ? 4u : 0u;
     p.froxel_gi_opt = f.radv() ? 1 : 0;
@@ -1349,6 +1356,7 @@ template <class Line> void device_policy_log(const DevicePolicy& p, const Device
               p.set(Sw::replay_queue_priority) ? "*" : "");
         l.flag("pcache_small_pc", p.pcache_small_pc);
         l.flag("bc_small_runs", p.bc_small_runs);
+        l.flag("frag_wave64", p.frag_wave64);
         l.flag("spirv_load_passes", p.spirv_load_passes);
         l.add(" spirv_page_coalesce=%u froxel_gi=%d", (unsigned)p.spirv_page_coalesce, p.froxel_gi_opt);
         line(l.text);
