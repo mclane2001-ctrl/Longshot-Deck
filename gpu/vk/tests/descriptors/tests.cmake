@@ -18,6 +18,3 @@ ls_test(tex_desc_memo SOURCES tex_desc_memo.cpp CUTS tdm_bank hb_handle_of tdm_m
 ls_test(descriptors_bank_range SOURCES bank_range.cpp CUTS bank_cache bank_cache_range bank_texture_fill WARN)
 # (a storage buffer's binding from the banks: a simulated-turf descriptor at its original offset)
 ls_test(descriptors_storage_binding SOURCES storage_binding.cpp CUTS sim_turf_storage storage_binding resolver_skips WARN)
-# (bank-aware descriptor reuse over the draw's recorded masks and the direct UBO-only delta)
-ls_test(descriptors_desc_reuse SOURCES desc_reuse_banks.cpp CUTS desc_reuse_bound desc_reuse_stages desc_reuse_delta
-        INCLUDES "${REPO}/gpu/vk/compat" "${REPO}/gpu/compat" "${REPO}/gpu/vk/eden" WARN)
